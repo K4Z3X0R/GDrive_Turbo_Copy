@@ -376,3 +376,64 @@ def test_fresh_folders_skip_redundant_search_and_index_calls():
     r2 = Copier(c, _cfg(src_root, dst_parent)).run()
     assert r2.fully_ok and r2.copied_count == 0 and r2.skipped_count == 3
     assert sub_dests.issubset(set(c.list_children_calls))
+
+
+def test_capabilities_can_copy_false_skips_api_call_and_reports_failed():
+    c = FakeDriveClient()
+    src_root = c.add_folder("SourceRoot")
+    dst_parent = c.add_folder("DestParent")
+    locked = c.add_file("restricted.pdf", src_root, size=100, md5="ml", mime="application/pdf")
+    c.nodes[locked]["capabilities"] = {"canCopy": False}
+    c.add_file("ok.txt", src_root, size=5, md5="mo", mime="text/plain")
+
+    result = Copier(c, _cfg(src_root, dst_parent)).run()
+
+    assert result.copied_count == 1
+    assert c.copy_calls == 1  # doomed copy call was never sent!
+    assert len(result.failed_items) == 1
+    assert result.failed_items[0].reason == "cannotCopyFile"
+
+
+def test_copier_registers_url_resource_keys_and_uses_orderby_only_when_paginating():
+    class _SpyClient(FakeDriveClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.registered_keys: list[tuple[str | None, str | None]] = []
+            self.order_bys: list[str | None] = []
+
+        def register_resource_key(self, file_id, resource_key) -> None:
+            self.registered_keys.append((file_id, resource_key))
+
+        def list_children(self, folder_id, *, exclude_substrings=(), order_by=None, page_token=None):
+            self.order_bys.append(order_by)
+            return super().list_children(
+                folder_id, exclude_substrings=exclude_substrings, order_by=order_by, page_token=page_token
+            )
+
+    c = _SpyClient()
+    src_root = c.add_folder("SourceRoot")
+    dst_parent = c.add_folder("DestParent")
+    c.add_file("a.txt", src_root, size=3, md5="ma", mime="text/plain")
+
+    cfg = CopyConfig(
+        source_link=f"{folder_link(src_root)}?resourcekey=0-SRCKEY",
+        dest_link=f"{folder_link(dst_parent)}?resourcekey=0-DSTKEY",
+        workers=1,
+        verify_mode=VerifyMode.CHECKSUM,
+    )
+    Copier(c, cfg).run()
+    assert (src_root, "0-SRCKEY") in c.registered_keys
+    assert (dst_parent, "0-DSTKEY") in c.registered_keys
+    assert all(ob is None for ob in c.order_bys)  # non-paginated omits orderBy
+
+    c.order_bys.clear()
+    cfg_paged = CopyConfig(
+        source_link=folder_link(src_root),
+        dest_link=folder_link(dst_parent),
+        workers=1,
+        verify_mode=VerifyMode.CHECKSUM,
+        from_page=1,
+        to_page=1,
+    )
+    Copier(c, cfg_paged).run()
+    assert "name" in c.order_bys  # paginated root requests deterministic name ordering

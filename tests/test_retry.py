@@ -211,3 +211,21 @@ def test_transient_network_and_socket_errors_are_retried():
 
     assert execute_with_retry(flaky_net, sleep=lambda d: None) == "recovered"
     assert calls["n"] == 3
+
+
+@pytest.mark.parametrize(
+    "status, reason, expected",
+    [
+        (403, "sharingRateLimitExceeded", ErrorClass.TRANSIENT),
+        (403, "backendError", ErrorClass.TRANSIENT),
+        (403, "userStorageQuotaExceeded", ErrorClass.FATAL_QUOTA),
+        (403, "domainStorageQuotaExceeded", ErrorClass.FATAL_QUOTA),
+        (403, "sharedDriveFileLimitExceeded", ErrorClass.FATAL_QUOTA),
+        (403, "teamDriveHierarchyTooDeepLimitExceeded", ErrorClass.FATAL_QUOTA),
+        (403, "abusiveContent", ErrorClass.FATAL_PERMISSION),
+        (400, "cannotCopyFolder", ErrorClass.FATAL_PERMISSION),
+        (403, "fileTooBig", ErrorClass.FATAL_PERMISSION),
+    ],
+)
+def test_classify_rclone_drive_error_reasons(status, reason, expected):
+    assert classify_error(make_error(status, reason)) is expected

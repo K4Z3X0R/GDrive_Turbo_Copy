@@ -56,10 +56,10 @@ Interrupted? Just run the same command again — it resumes and skips what's alr
 | **Multi-threaded** (1–16 workers, incl. parallel file shortcuts) with **adaptive** back-off/recovery & thread-safe OAuth refresh | **Resume log** is schema-versioned, **SHA-256 integrity-hashed**, written atomically with adaptive flush cadence |
 | **Adaptive rate pacing** (AIMD token bucket): starts at ~10 req/s, auto-tunes down on throttling and back up on success | **Resilient transport**: 120s HTTP socket timeouts + automatic retries on transient TCP/SSL/network blips |
 | **Global `Retry-After` cooldown** — when Drive says "slow down", *all* workers wait out the window together | **Quota guard** reserves bytes under a lock and **stops gracefully** before the cap |
-| **`--fast-list`** ORs up to 50 sibling folders into one list call on wide trees | **Never silently skips** a folder (multi-parent listing has a per-folder fallback) |
-| Minimal API payloads via field masks | **Circuit breaker** bails after sustained rate-limiting instead of hammering for 24h |
+| **`--fast-list`** ORs up to 50 sibling folders into one list call on wide trees (unsorted + auto `corpora=drive` scoping on Shared Drives) | **Never silently skips** a folder (multi-parent listing has a per-folder fallback) |
+| Minimal API payloads via field masks + pre-checks `capabilities.canCopy` before copying | **Circuit breaker** bails after sustained rate-limiting instead of hammering for 24h |
 
-Also: Shared Drive support, shortcut resolution + loop detection, metadata fidelity (`modifiedTime`/`description`), exclude filters, dry-run, and a `failed_report.json` for anything that couldn't be copied.
+Also: Shared Drive support (`corpora=drive` auto-scoping), **`resourceKey`** support for link-shared folders/files (`X-Goog-Drive-Resource-Keys`), shortcut resolution + loop detection, metadata fidelity (`modifiedTime`/`description`), exclude filters, dry-run, and a `failed_report.json` for anything that couldn't be copied.
 
 ## How a copy works
 
@@ -237,8 +237,7 @@ CI runs the same lint + tests on Python 3.9–3.13.
 
 Intentionally left out for now (correctness/effort trade-offs); contributions welcome:
 
-- **Mid-page resume cursor**: persist each folder's `pageToken` so a crash inside a single huge folder resumes mid-page instead of re-listing that folder. (Subtree-level fast resume already exists via `--skip-completed-folders`, which skips whole folders copied in full last run.)
-- **Shared-drive `corpora=drive` scoping** and **gzip transport** tuning (efficiency only).
+- **Mid-page resume cursor**: persist each folder's `pageToken` so a crash inside a single huge folder resumes mid-page instead of re-listing that folder (Drive `pageToken`s can expire across 24h waits; subtree-level fast resume already exists via `--skip-completed-folders`).
 
 ## Troubleshooting
 

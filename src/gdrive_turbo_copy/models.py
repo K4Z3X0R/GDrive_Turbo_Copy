@@ -109,6 +109,10 @@ class DriveFile:
     size: int | None = None
     md5: str | None = None
     shortcut_target_id: str | None = None
+    shortcut_target_resource_key: str | None = None
+    resource_key: str | None = None
+    drive_id: str | None = None
+    can_copy: bool | None = None
     app_properties: dict[str, str] = field(default_factory=dict)
     trashed: bool = False
     modified_time: str | None = None
@@ -139,6 +143,8 @@ class DriveFile:
         except (TypeError, ValueError):
             size_val = None
         shortcut = data.get("shortcutDetails") or {}
+        caps = data.get("capabilities")
+        can_copy = caps.get("canCopy") if isinstance(caps, dict) and "canCopy" in caps else None
         return cls(
             id=data.get("id", ""),
             name=data.get("name", ""),
@@ -146,6 +152,10 @@ class DriveFile:
             size=size_val,
             md5=data.get("md5Checksum"),
             shortcut_target_id=shortcut.get("targetId"),
+            shortcut_target_resource_key=shortcut.get("targetResourceKey"),
+            resource_key=data.get("resourceKey"),
+            drive_id=data.get("driveId"),
+            can_copy=(bool(can_copy) if can_copy is not None else None),
             app_properties=dict(data.get("appProperties") or {}),
             trashed=bool(data.get("trashed", False)),
             modified_time=data.get("modifiedTime"),

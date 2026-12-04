@@ -29,14 +29,24 @@ T = TypeVar("T")
 # Transient HTTP statuses (network/server hiccups + rate limiting).
 _RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
-# 403 reasons that mean "slow down", not "you can't do this".
-_RATE_LIMIT_REASONS = {"ratelimitexceeded", "userratelimitexceeded"}
+# 403 / 5xx reasons that mean "slow down" or transient backend hiccup, not fatal.
+_RATE_LIMIT_REASONS = {
+    "ratelimitexceeded",
+    "userratelimitexceeded",
+    "sharingratelimitexceeded",
+    "backenderror",
+    "internalerror",
+}
 
-# Fatal: never retry. Quota that resets only after ~24h, or hard limits.
+# Fatal: never retry. Quota that resets only after ~24h, or hard Drive/Shared Drive limits.
 _FATAL_QUOTA_REASONS = {
     "storagequotaexceeded",
+    "userstoragequotaexceeded",
+    "domainstoragequotaexceeded",
     "dailylimitexceeded",
     "teamdrivefilelimitexceeded",
+    "shareddrivefilelimitexceeded",
+    "teamdrivehierarchytoodeeplimitexceeded",
     "numchildreninnonrootlimitexceeded",
     "activeitemcreationlimitexceeded",
 }
@@ -46,6 +56,7 @@ _FATAL_QUOTA_SUBSTRINGS = (
     "upload limit",
     "creation limit",
     "the number of children",
+    "file limit for this shared drive",
 )
 _FATAL_PERMISSION_REASONS = {"insufficientfilepermissions"}
 # Copy-specific non-retryable reasons: the file simply cannot be copied. Named
@@ -53,7 +64,12 @@ _FATAL_PERMISSION_REASONS = {"insufficientfilepermissions"}
 # the failed report reason is precise.
 _FATAL_SKIP_REASONS = {
     "cannotcopyfile",
+    "cannotcopyfolder",
+    "notcopyable",
     "filenotexportable",
+    "filetoobig",
+    "abusivecontent",
+    "cannotdownloadabusivefile",
     "downloadrestrictedforrevision",
     "cannotmodifyinheritedteamdrivepermission",
 }

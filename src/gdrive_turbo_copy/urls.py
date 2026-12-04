@@ -10,6 +10,7 @@ _PATTERNS = [
     re.compile(r"/d/([A-Za-z0-9_-]{10,})"),
 ]
 _BARE_ID = re.compile(r"^[A-Za-z0-9_-]{25,}$")
+_RESOURCE_KEY = re.compile(r"(?:[?&]|^)resourcekey=([A-Za-z0-9_-]+)", re.IGNORECASE)
 
 
 def extract_folder_id(url: str | None) -> str | None:
@@ -25,3 +26,11 @@ def extract_folder_id(url: str | None) -> str | None:
             return match.group(1)
     match = _BARE_ID.fullmatch(url)
     return match.group(0) if match else None
+
+
+def extract_resource_key(url: str | None) -> str | None:
+    """Extract a Drive ``resourcekey`` query parameter from a shared link, if present."""
+    if not url:
+        return None
+    match = _RESOURCE_KEY.search(url.strip())
+    return match.group(1) if match else None

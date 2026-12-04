@@ -28,8 +28,8 @@ from .retry import (
 )
 
 _FILE_SUBFIELDS = (
-    "id,name,mimeType,size,md5Checksum,shortcutDetails,appProperties,trashed,"
-    "modifiedTime,createdTime,description"
+    "id,name,mimeType,size,md5Checksum,shortcutDetails,resourceKey,driveId,"
+    "capabilities(canCopy),appProperties,trashed,modifiedTime,createdTime,description"
 )
 _LIST_FIELDS = f"files({_FILE_SUBFIELDS}),nextPageToken"
 _LIST_FIELDS_WITH_PARENTS = f"files({_FILE_SUBFIELDS},parents),nextPageToken"
@@ -37,6 +37,7 @@ _FILE_FIELDS = f"{_FILE_SUBFIELDS},parents"
 # Enough for the copier to verify a copy straight from the copy response,
 # avoiding a second metadata round-trip per file (~2x fewer API calls).
 _COPY_RETURN_FIELDS = "id,name,mimeType,size,md5Checksum,appProperties"
+_RESOURCE_KEYS_HEADER = "X-Goog-Drive-Resource-Keys"
 
 
 def _escape(value: str) -> str:
@@ -59,8 +60,77 @@ class DriveClient:
         self._policy = retry_policy or RetryPolicy()
         self._pacer = pacer
         self._logger = logger or get_logger("drive")
+        self._meta_lock = threading.Lock()
+        # File/folder ID -> resourceKey (from share links & API metadata), sent
+        # via X-Goog-Drive-Resource-Keys so link-shared items don't 404/403.
+        self._resource_keys: dict[str, str] = {}
+        # Folder ID -> Shared Drive ID (from API metadata), used to scope
+        # files.list queries with corpora="drive" + driveId for faster listing
+        # without ever breaking cross-drive shortcuts.
+        self._folder_drive_ids: dict[str, str] = {}
 
     # -- internals ----------------------------------------------------------
+
+    def register_resource_key(self, file_id: str | None, resource_key: str | None) -> None:
+        """Register a Drive ``resourceKey`` so subsequent requests send the header."""
+        if file_id and resource_key:
+            with self._meta_lock:
+                self._resource_keys[file_id] = resource_key
+
+    def _observe_item(self, item: object) -> None:
+        if not isinstance(item, dict):
+            return
+        fid = item.get("id")
+        rkey = item.get("resourceKey")
+        did = item.get("driveId")
+        shortcut = item.get("shortcutDetails") or {}
+        t_id = shortcut.get("targetId") if isinstance(shortcut, dict) else None
+        t_key = shortcut.get("targetResourceKey") if isinstance(shortcut, dict) else None
+        if not (rkey or did or t_key):
+            return
+        with self._meta_lock:
+            if fid and rkey:
+                self._resource_keys[fid] = str(rkey)
+            if fid and did and item.get("mimeType") in (None, FOLDER_MIME):
+                self._folder_drive_ids[fid] = str(did)
+            if t_id and t_key:
+                self._resource_keys[str(t_id)] = str(t_key)
+
+    def _observe_items(self, items: Iterable[object]) -> None:
+        for item in items:
+            self._observe_item(item)
+
+    def _resource_key_header_for(self, file_ids: Iterable[str]) -> str | None:
+        pairs: list[str] = []
+        seen: set[str] = set()
+        with self._meta_lock:
+            for fid in file_ids:
+                if not fid or fid in seen:
+                    continue
+                seen.add(fid)
+                rkey = self._resource_keys.get(fid)
+                if rkey:
+                    pairs.append(f"{fid}/{rkey}")
+        return ",".join(pairs) if pairs else None
+
+    def _attach_resource_keys(self, req: object, file_ids: Iterable[str]) -> object:
+        header_val = self._resource_key_header_for(file_ids)
+        if header_val:
+            headers = getattr(req, "headers", None)
+            if isinstance(headers, dict):
+                headers[_RESOURCE_KEYS_HEADER] = header_val
+        return req
+
+    def _drive_scope_for(self, folder_ids: list[str]) -> dict[str, str]:
+        """Return ``{"corpora": "drive", "driveId": ...}`` when all folders share
+        one known Shared Drive; empty dict otherwise (safe for My Drive & mixed)."""
+        if not folder_ids:
+            return {}
+        with self._meta_lock:
+            drive_ids = [self._folder_drive_ids.get(fid) for fid in folder_ids]
+        if drive_ids[0] and all(d == drive_ids[0] for d in drive_ids):
+            return {"corpora": "drive", "driveId": drive_ids[0]}
+        return {}
 
     def _svc(self):
         svc = getattr(self._local, "svc", None)
@@ -137,18 +207,26 @@ class DriveClient:
             query += f" and ({clause})"
 
         def build():
-            return self._svc().files().list(
+            kwargs: dict = dict(
                 q=query,
-                orderBy=order_by or "name, createdTime",
                 pageSize=1000,
                 fields=_LIST_FIELDS,
                 pageToken=page_token,
                 supportsAllDrives=True,
                 includeItemsFromAllDrives=True,
             )
+            # Only send orderBy when explicitly requested (e.g. root pagination):
+            # Drive's server-side sorting (especially createdTime) is slow and
+            # prone to 503 timeouts on large folders and Shared Drives.
+            if order_by:
+                kwargs["orderBy"] = order_by
+            kwargs.update(self._drive_scope_for([folder_id]))
+            return self._attach_resource_keys(self._svc().files().list(**kwargs), (folder_id,))
 
         res = self._run(OperationType.LIST, build)
-        return res.get("files", []), res.get("nextPageToken")
+        files = res.get("files", [])
+        self._observe_items(files)
+        return files, res.get("nextPageToken")
 
     def list_children_multi(
         self,
@@ -169,26 +247,36 @@ class DriveClient:
             query += f" and ({clause})"
 
         def build():
-            return self._svc().files().list(
+            # Omit orderBy: sorting across up to 50 OR'd parents slows Drive down
+            # and causes 503 timeouts; the copier does not need sorted children.
+            kwargs: dict = dict(
                 q=query,
-                orderBy="name, createdTime",
                 pageSize=1000,
                 fields=_LIST_FIELDS_WITH_PARENTS,
                 pageToken=page_token,
                 supportsAllDrives=True,
                 includeItemsFromAllDrives=True,
             )
+            kwargs.update(self._drive_scope_for(parent_ids))
+            return self._attach_resource_keys(self._svc().files().list(**kwargs), parent_ids)
 
         res = self._run(OperationType.LIST, build)
-        return res.get("files", []), res.get("nextPageToken")
+        files = res.get("files", [])
+        self._observe_items(files)
+        return files, res.get("nextPageToken")
 
     def get_metadata(self, file_id: str, *, fields: str | None = None):
         def build():
-            return self._svc().files().get(
-                fileId=file_id, fields=fields or _FILE_FIELDS, supportsAllDrives=True
+            return self._attach_resource_keys(
+                self._svc().files().get(
+                    fileId=file_id, fields=fields or _FILE_FIELDS, supportsAllDrives=True
+                ),
+                (file_id,),
             )
 
-        return self._run(OperationType.METADATA, build)
+        res = self._run(OperationType.METADATA, build)
+        self._observe_item(res)
+        return res
 
     def copy_file(
         self,
@@ -206,7 +294,8 @@ class DriveClient:
                 kwargs["ignoreDefaultVisibility"] = True
             if keep_revision_forever:
                 kwargs["keepRevisionForever"] = True
-            return self._svc().files().copy(**kwargs)
+            key_ids = [file_id, *(body.get("parents") or ())]
+            return self._attach_resource_keys(self._svc().files().copy(**kwargs), key_ids)
 
         return self._run(OperationType.COPY, build)
 
@@ -216,9 +305,19 @@ class DriveClient:
             body["appProperties"] = app_properties
 
         def build():
-            return self._svc().files().create(body=body, fields="id", supportsAllDrives=True)
+            return self._attach_resource_keys(
+                self._svc().files().create(body=body, fields="id", supportsAllDrives=True),
+                (parent_id,),
+            )
 
-        return self._run(OperationType.CREATE_FOLDER, build)
+        res = self._run(OperationType.CREATE_FOLDER, build)
+        new_id = res.get("id") if isinstance(res, dict) else None
+        if new_id:
+            with self._meta_lock:
+                parent_drive = self._folder_drive_ids.get(parent_id)
+                if parent_drive:
+                    self._folder_drive_ids[new_id] = parent_drive
+        return res
 
     def search(
         self,
@@ -243,7 +342,10 @@ class DriveClient:
 
     def get_media(self, file_id: str) -> bytes:
         def build():
-            return self._svc().files().get_media(fileId=file_id, supportsAllDrives=True)
+            return self._attach_resource_keys(
+                self._svc().files().get_media(fileId=file_id, supportsAllDrives=True),
+                (file_id,),
+            )
 
         return self._run(OperationType.METADATA, build)
 

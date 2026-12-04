@@ -35,7 +35,7 @@ from .models import (
 )
 from .resume_store import ResumeState, ResumeStore
 from .retry import classify_error, parse_http_error
-from .urls import extract_folder_id
+from .urls import extract_folder_id, extract_resource_key
 
 # --- Duplicate detection (pure, unit-tested) ---------------------------------
 
@@ -205,6 +205,11 @@ class Copier:
         dest_parent_id = extract_folder_id(cfg.dest_link)
         assert source_id and dest_parent_id  # validated above
 
+        register_rkey = getattr(self.client, "register_resource_key", None)
+        if callable(register_rkey):
+            register_rkey(source_id, extract_resource_key(cfg.source_link))
+            register_rkey(dest_parent_id, extract_resource_key(cfg.dest_link))
+
         account = self._account_id()
         self._state.account = account
         self._state.source_root_id = source_id
@@ -226,7 +231,9 @@ class Copier:
             return self._result
 
         try:
-            src_meta = self.client.get_metadata(source_id, fields="id,name,mimeType,trashed")
+            src_meta = self.client.get_metadata(
+                source_id, fields="id,name,mimeType,trashed,driveId,resourceKey"
+            )
         except Exception as exc:
             self._result.stop_reason = f"Cannot access source folder: {exc}"
             log_event(self.log, logging.ERROR, "source_inaccessible", error=str(exc))
@@ -325,7 +332,7 @@ class Copier:
         """
         try:
             meta = self.client.get_metadata(
-                dest_parent_id, fields="id,mimeType,trashed,capabilities(canAddChildren)"
+                dest_parent_id, fields="id,mimeType,trashed,driveId,resourceKey,capabilities(canAddChildren)"
             )
         except Exception as exc:  # noqa: BLE001
             return f"Cannot access destination folder: {exc}"
@@ -683,6 +690,18 @@ class Copier:
 
         size = src.size or 0
 
+        # Pre-check Drive capabilities (included free in files.list): skip
+        # non-copyable files (owner-restricted viewer items, Forms/Sites/Maps)
+        # before burning a doomed files.copy API call.
+        if src.can_copy is False:
+            self._record_failed(
+                src, reason="cannotCopyFile",
+                message="File cannot be copied (capabilities.canCopy is false).",
+                parent_source_id=parent_source_id, source_shortcut_id=shortcut_id,
+                effective_source_id=eff_id,
+            )
+            return
+
         # A single file larger than the daily copy cap can never be copied by
         # the API — skip and report it instead of issuing a doomed call.
         if size and size > MAX_SINGLE_FILE_COPY_GB * GIB:
@@ -997,8 +1016,8 @@ class Copier:
             try:
                 meta = self.client.get_metadata(
                     target_id,
-                    fields="id,name,mimeType,size,md5Checksum,shortcutDetails,"
-                    "trashed,modifiedTime,createdTime,description",
+                    fields="id,name,mimeType,size,md5Checksum,shortcutDetails,resourceKey,driveId,"
+                    "capabilities(canCopy),trashed,modifiedTime,createdTime,description",
                 )
             except Exception as exc:  # noqa: BLE001
                 self._raise_if_fatal_quota(exc, f"resolving shortcut '{src.name}'")
@@ -1045,11 +1064,17 @@ class Copier:
         page_token: str | None = None
         page = 0
         lower = from_page if from_page > 0 else 1
+        # Only request server-side ordering when paginating root children so page
+        # boundaries stay deterministic; avoid `createdTime` (notorious for 503
+        # timeouts on large folders/Shared Drives). Non-paginated lists stay
+        # unsorted for maximum Drive API speed.
+        order_by = "name" if (from_page > 0 or to_page > 0) else None
         while True:
             try:
                 files, page_token = self.client.list_children(
                     folder_id,
                     exclude_substrings=self.config.exclude_substrings,
+                    order_by=order_by,
                     page_token=page_token,
                 )
             except Exception as exc:  # noqa: BLE001
