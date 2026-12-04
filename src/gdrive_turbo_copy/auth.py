@@ -90,6 +90,9 @@ def fetch_account_identifier(client) -> str | None:
         pass
     try:
         root = client.get_metadata("root", fields="id")
-        return f"root-{root.get('id')}"
+        root_id = root.get("id")
+        if root_id:
+            return f"root-{root_id}"
+        return None
     except Exception:
         return None

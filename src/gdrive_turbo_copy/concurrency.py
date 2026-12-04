@@ -37,6 +37,7 @@ class AdaptiveConcurrencyController:
         increase_after: int = 20,
     ) -> None:
         copy_workers = max(1, copy_workers)
+        increase_after = max(1, int(increase_after))
         list_max = list_workers if list_workers is not None else max(2, copy_workers)
         create_max = create_workers if create_workers is not None else max(1, copy_workers // 2 or 1)
         meta_max = metadata_workers if metadata_workers is not None else copy_workers
@@ -49,7 +50,9 @@ class AdaptiveConcurrencyController:
             OperationType.CREATE_FOLDER: _Limiter(
                 max(1, create_max), 1, max(1, create_max), increase_after=increase_after
             ),
-            OperationType.LOG_UPDATE: _Limiter(max(1, log_workers), 1, max(1, log_workers)),
+            OperationType.LOG_UPDATE: _Limiter(
+                max(1, log_workers), 1, max(1, log_workers), increase_after=increase_after
+            ),
             OperationType.METADATA: _Limiter(
                 max(1, meta_max), 1, max(1, meta_max), increase_after=increase_after
             ),
@@ -74,8 +77,11 @@ class AdaptiveConcurrencyController:
     def record_success(self, op: OperationType) -> None:
         limiter = self._limiters[op]
         with self._cond:
+            if limiter.limit >= limiter.max_limit:
+                limiter.successes = 0
+                return
             limiter.successes += 1
-            if limiter.successes >= limiter.increase_after and limiter.limit < limiter.max_limit:
+            if limiter.successes >= limiter.increase_after:
                 limiter.limit += 1
                 limiter.successes = 0
                 self._cond.notify_all()

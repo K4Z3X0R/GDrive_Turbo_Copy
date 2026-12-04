@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gdrive-turbo-copy"
-version = "2.2.0"
+version = "2.3.0"
 description = "Fast, resumable, server-side Google Drive folder-to-folder copier with Shared Drive support."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -26,8 +26,8 @@ dependencies = [
 dev = ["pytest>=7.0", "pytest-timeout>=2.1", "ruff>=0.4"]
 
 [project.urls]
-Homepage = "https://github.com/ekaznyra/GDrive_Turbo_Copy"
-Repository = "https://github.com/ekaznyra/GDrive_Turbo_Copy"
+Homepage = "https://github.com/K4Z3X0R/GDrive_Turbo_Copy"
+Repository = "https://github.com/K4Z3X0R/GDrive_Turbo_Copy"
 
 [project.scripts]
 gdrive-turbo-copy = "gdrive_turbo_copy.cli:main"

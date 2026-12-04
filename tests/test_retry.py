@@ -139,3 +139,45 @@ def test_retry_events_recorded():
     execute_with_retry(flaky, sleep=lambda d: None, on_event=events.append)
     assert len(events) == 1
     assert events[0].error_class == ErrorClass.TRANSIENT.value
+
+
+def test_parse_retry_after_float_and_zero():
+    assert parse_retry_after(make_error(429, "rateLimitExceeded", retry_after="1.5")) == 1.5
+    assert parse_retry_after(make_error(429, "rateLimitExceeded", retry_after=0)) == 0.0
+    assert parse_retry_after(make_error(429, "rateLimitExceeded", retry_after="0")) == 0.0
+
+
+def test_parse_retry_after_case_sensitive_resp_get():
+    class _CaseResp:
+        status = 429
+
+        def get(self, key, default=None):
+            return "4" if key == "Retry-After" else default
+
+    class _Err(Exception):
+        resp = _CaseResp()
+        content = b"{}"
+
+    assert parse_retry_after(_Err()) == 4.0
+
+
+def test_parse_retry_after_naive_http_date_uses_utc():
+    import calendar
+    import time as _t
+
+    # Naive HTTP date (no timezone suffix) should be interpreted as UTC, not local time.
+    err = make_error(503, "", retry_after="Mon, 01 Jan 2035 00:00:10")
+    ref = calendar.timegm(_t.strptime("2035-01-01 00:00:00", "%Y-%m-%d %H:%M:%S"))
+    delay = parse_retry_after(err, now=ref)
+    assert delay is not None and 9.0 <= delay <= 11.0
+
+
+def test_execute_with_zero_max_attempts_runs_once():
+    calls = {"n": 0}
+
+    def once():
+        calls["n"] += 1
+        return "ok"
+
+    assert execute_with_retry(once, policy=RetryPolicy(max_attempts=0), sleep=lambda d: None) == "ok"
+    assert calls["n"] == 1

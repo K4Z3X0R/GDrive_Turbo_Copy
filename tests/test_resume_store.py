@@ -148,3 +148,34 @@ def test_broken_log_raises_without_ignore():
     # Tolerated when ignore_broken=True.
     state = ResumeStore(client).load(root, "me@x.com", ignore_broken=True)
     assert state.copied_ids == set()
+
+
+def test_deserialize_rejects_malformed_field_types():
+    raw = {"schema_version": 4, "copied_file_ids": "not-a-list", "folder_map": {}}
+    with pytest.raises(IntegrityError):
+        deserialize(json.dumps(raw).encode())
+
+
+def test_load_deduplicates_failed_items_and_ignores_non_json_prefix_files():
+    client = FakeDriveClient()
+    root = client.add_folder("root")
+    fi = FailedItem("f1", "a.bin", "application/octet-stream", "copyFailed", "boom", parent_source_id="p1")
+
+    s1 = ResumeStore(client)
+    st1 = s1.load(root, "a@x.com")
+    st1.dest_root_id = root
+    st1.failed_items = [fi]
+    s1.save(st1)
+
+    s2 = ResumeStore(client)
+    st2 = s2.load(root, "b@x.com")
+    st2.dest_root_id = root
+    st2.failed_items = [fi]
+    s2.save(st2)
+
+    # Unrelated non-.json file sharing the log prefix should be ignored.
+    client.create_json_file(".gdrive_copy_resume.backup.txt", root, b"not json{", app_properties={})
+
+    merged = ResumeStore(client).load(root, "a@x.com")
+    assert len(merged.failed_items) == 1
+    assert merged.failed_items[0].source_id == "f1"

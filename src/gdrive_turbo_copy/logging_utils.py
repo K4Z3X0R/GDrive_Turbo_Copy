@@ -32,15 +32,20 @@ def setup_logging(level: str | int = "INFO", *, json_format: bool = False) -> lo
     if isinstance(level, str):
         level = getattr(logging, level.upper(), logging.INFO)
     logger.setLevel(level)
+    formatter: logging.Formatter = (
+        _JsonFormatter()
+        if json_format
+        else logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    )
     if not logger.handlers:
         handler = logging.StreamHandler(sys.stdout)
-        if json_format:
-            handler.setFormatter(_JsonFormatter())
-        else:
-            handler.setFormatter(
-                logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
-            )
+        handler._gdrive_turbo_managed = True  # type: ignore[attr-defined]
+        handler.setFormatter(formatter)
         logger.addHandler(handler)
+    else:
+        for existing in logger.handlers:
+            if getattr(existing, "_gdrive_turbo_managed", False):
+                existing.setFormatter(formatter)
     logger.propagate = False
     return logger
 

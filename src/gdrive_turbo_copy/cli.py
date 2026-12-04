@@ -14,6 +14,7 @@ import argparse
 import sys
 from collections.abc import Sequence
 
+from . import __version__
 from .logging_utils import setup_logging
 from .models import (
     DEFAULT_MAX_COPY_SIZE_GB,
@@ -30,6 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="gdrive-turbo-copy",
         description="Fast, resumable, server-side Google Drive folder-to-folder copier.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--source", required=True, help="Source Drive folder link or ID.")
     parser.add_argument("--dest", required=True, help="Destination Drive folder link or ID.")
     parser.add_argument(
@@ -76,7 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-completed-folders", action="store_true",
         help="On resume, skip re-listing subtrees copied in full last run (faster; "
-             "won't pick up newly-added files in those subtrees; composes with --fast-list).",
+             "won't pick up newly-added files in those subtrees).",
     )
     parser.add_argument(
         "--no-colab", action="store_true",
@@ -130,6 +132,8 @@ def _print_summary(result) -> None:
         print(f"  Volume:   {result.copied_bytes / GIB:.2f} GB")
     if result.stop_reason:
         print(f"  Stop reason: {result.stop_reason}")
+    if result.had_listing_errors:
+        print("  WARNING: one or more folders encountered listing errors (see logs / failed_report.json).")
     if result.log_save_failed:
         print(f"  WARNING: resume log save failed: {result.log_save_error}")
     print(line)
@@ -167,24 +171,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     copier = Copier(client, config, logger=logger)
 
     # Flush progress and stop gracefully on Ctrl-C / SIGTERM instead of dying
-    # mid-write and losing un-logged progress.
+    # mid-write and losing un-logged progress. Avoid calling logging inside the
+    # signal handler (logging locks are not signal-reentrant).
     def _on_signal(signum, _frame):
-        logger.warning("received signal %s; stopping gracefully and saving progress...", signum)
         copier.request_stop(f"Interrupted by signal {signum}; progress saved to the resume log.")
 
+    prev_handlers: dict[int, object] = {}
     for _sig in (getattr(signal, "SIGINT", None), getattr(signal, "SIGTERM", None)):
         if _sig is not None:
             try:
+                prev_handlers[_sig] = signal.getsignal(_sig)
                 signal.signal(_sig, _on_signal)
             except (ValueError, OSError):  # not in main thread / unsupported
                 pass
 
-    result = copier.run()
+    try:
+        result = copier.run()
+    finally:
+        for _sig, _prev in prev_handlers.items():
+            try:
+                signal.signal(_sig, _prev)  # type: ignore[arg-type]
+            except (ValueError, OSError):
+                pass
     _print_summary(result)
 
-    if result.stop_reason and result.copied_count == 0 and not result.dry_run:
-        return 1
-    return 0
+    if result.dry_run:
+        return 1 if (result.stop_reason or result.has_failures or result.had_listing_errors) else 0
+    return 0 if result.fully_ok else 1
 
 
 if __name__ == "__main__":  # pragma: no cover

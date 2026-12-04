@@ -64,7 +64,7 @@ def _compute_completed_folders(self):                # cuối run, sau khi xả 
     ... # đệ quy hậu-thứ-tự, bảo toàn: chỉ trả về thư mục chứng minh được đã copy đủ
 ```
 
-Điểm chèn: bỏ qua thư mục ngay đầu `_copy_folder` (chỉ với thư mục thật, không phải đích của shortcut, và chỉ khi bật cờ); ghi node sau khi list ở `run()` (gốc) và `_copy_folder` (các thư mục con); trong `run()`'s `finally`, `self._state.completed_folders |= self._compute_completed_folders()` **trước** khi lưu log.
+Điểm chèn: bỏ qua thư mục ngay đầu `_copy_folder` và `_enqueue_folder` (cả đường mặc định lẫn `--fast-list`, chỉ với thư mục thật, không phải đích của shortcut, và chỉ khi bật cờ); ghi node sau khi list ở `run()` (gốc), `_copy_folder`, và `_process_level_fast`, đồng thời chỉ đánh dấu `traversed = True` khi duyệt trọn cấp con không bị dừng sớm; trong `run()`'s `finally`, `self._state.completed_folders |= self._compute_completed_folders()` **trước** khi lưu log.
 
 **3. `models.py`** — `CopyConfig.skip_completed_folders: bool = False` và `CopyResult.skipped_complete_folders: int`.
 

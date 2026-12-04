@@ -16,12 +16,16 @@ import threading
 from collections.abc import Iterable
 from typing import Callable
 
-from googleapiclient.http import MediaInMemoryUpload
-
 from .concurrency import AdaptiveConcurrencyController
 from .logging_utils import get_logger
 from .models import FOLDER_MIME, OperationType
-from .retry import RetryEvent, RetryPolicy, execute_with_retry
+from .retry import (
+    RetryEvent,
+    RetryPolicy,
+    execute_with_retry,
+    parse_http_error,
+    parse_retry_after,
+)
 
 _FILE_SUBFIELDS = (
     "id,name,mimeType,size,md5Checksum,shortcutDetails,appProperties,trashed,"
@@ -31,7 +35,7 @@ _LIST_FIELDS = f"files({_FILE_SUBFIELDS}),nextPageToken"
 _LIST_FIELDS_WITH_PARENTS = f"files({_FILE_SUBFIELDS},parents),nextPageToken"
 _FILE_FIELDS = f"{_FILE_SUBFIELDS},parents"
 # Enough for the copier to verify a copy straight from the copy response,
-# avoiding a second metadata round-trip per file.
+# avoiding a second metadata round-trip per file (~2x fewer API calls).
 _COPY_RETURN_FIELDS = "id,name,mimeType,size,md5Checksum,appProperties"
 
 
@@ -72,11 +76,8 @@ class DriveClient:
         return self._exec(op, build_request)
 
     def _exec(self, op: OperationType, build_request: Callable[[], object]):
-        def on_event(event: RetryEvent) -> None:
-            # A 429 or a rate-limit 403 means "slow down": tell both the
-            # concurrency controller and the adaptive pacer to back off. Any
-            # Retry-After is forwarded so the pacer can open a global cooldown.
-            is_throttle = event.status == 429 or event.reason.lower() in (
+        def notify_throttle(reason: str, status: int | None, retry_after: float | None) -> None:
+            is_throttle = status == 429 or reason.lower() in (
                 "ratelimitexceeded",
                 "userratelimitexceeded",
             )
@@ -85,7 +86,13 @@ class DriveClient:
             if self._controller is not None:
                 self._controller.record_throttle(op)
             if self._pacer is not None:
-                self._pacer.record_throttle(retry_after=event.retry_after)
+                self._pacer.record_throttle(retry_after=retry_after)
+
+        def on_event(event: RetryEvent) -> None:
+            # A 429 or a rate-limit 403 means "slow down": tell both the
+            # concurrency controller and the adaptive pacer to back off. Any
+            # Retry-After is forwarded so the pacer can open a global cooldown.
+            notify_throttle(event.reason, event.status, event.retry_after)
 
         def call():
             # Proactive pacing applies to every actual HTTP attempt (incl. retries).
@@ -93,13 +100,20 @@ class DriveClient:
                 self._pacer.acquire()
             return build_request().execute()
 
-        result = execute_with_retry(
-            call,
-            operation=op.value,
-            policy=self._policy,
-            logger=self._logger,
-            on_event=on_event,
-        )
+        try:
+            result = execute_with_retry(
+                call,
+                operation=op.value,
+                policy=self._policy,
+                logger=self._logger,
+                on_event=on_event,
+            )
+        except Exception as exc:
+            # Forward throttle/Retry-After from the final failed attempt too
+            # (execute_with_retry only emits on_event when another retry follows).
+            reason, _, status = parse_http_error(exc)
+            notify_throttle(reason, status, parse_retry_after(exc))
+            raise
         if self._controller is not None:
             self._controller.record_success(op)
         if self._pacer is not None:
@@ -116,7 +130,7 @@ class DriveClient:
         order_by: str | None = None,
         page_token: str | None = None,
     ):
-        query = f"'{folder_id}' in parents and trashed = false"
+        query = f"'{_escape(folder_id)}' in parents and trashed = false"
         excludes = [s for s in exclude_substrings if s]
         if excludes:
             clause = " and ".join(f"not name contains '{_escape(s)}'" for s in excludes)
@@ -143,6 +157,8 @@ class DriveClient:
         exclude_substrings: Iterable[str] = (),
         page_token: str | None = None,
     ):
+        if not parent_ids:
+            return [], None
         # OR the parents into one query (rclone-style fast-list). Results carry
         # `parents` so the caller can map each file back to its source folder.
         parent_clause = " or ".join(f"'{_escape(pid)}' in parents" for pid in parent_ids)
@@ -227,13 +243,15 @@ class DriveClient:
 
     def get_media(self, file_id: str) -> bytes:
         def build():
-            return self._svc().files().get_media(fileId=file_id)
+            return self._svc().files().get_media(fileId=file_id, supportsAllDrives=True)
 
         return self._run(OperationType.METADATA, build)
 
     def create_json_file(
         self, name: str, parent_id: str, data: bytes, *, app_properties: dict | None = None
     ):
+        from googleapiclient.http import MediaInMemoryUpload
+
         body: dict = {"name": name, "parents": [parent_id]}
         if app_properties:
             body["appProperties"] = app_properties
@@ -248,6 +266,8 @@ class DriveClient:
         return self._run(OperationType.LOG_UPDATE, build)
 
     def update_file_content(self, file_id: str, data: bytes):
+        from googleapiclient.http import MediaInMemoryUpload
+
         def build():
             # Fresh media per attempt: MediaInMemoryUpload streams are single-use.
             media = MediaInMemoryUpload(data, mimetype="application/json", resumable=False)

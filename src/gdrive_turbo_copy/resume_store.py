@@ -112,8 +112,14 @@ def deserialize(data: bytes | str, *, verify_integrity: bool = True) -> ResumeSt
         if compute_integrity(raw) != stored_hash:
             raise IntegrityError("Resume log integrity hash mismatch (possibly corrupted).")
     migrated = migrate(raw)
-    copied = set(migrated.get("copied_file_ids", migrated.get("copied_ids", [])) or [])
-    failed = [FailedItem.from_dict(d) for d in (migrated.get("failed_items") or [])]
+    raw_copied = migrated.get("copied_file_ids", migrated.get("copied_ids", [])) or []
+    raw_folders = migrated.get("folder_map") or {}
+    raw_completed = migrated.get("completed_folder_ids") or []
+    raw_failed = migrated.get("failed_items") or []
+    if not isinstance(raw_copied, list) or not isinstance(raw_folders, dict) or not isinstance(raw_completed, list) or not isinstance(raw_failed, list):
+        raise IntegrityError("Resume log has malformed field types.")
+    copied = set(raw_copied)
+    failed = [FailedItem.from_dict(d) for d in raw_failed if isinstance(d, dict)]
     return ResumeState(
         schema_version=CURRENT_SCHEMA_VERSION,
         account=migrated.get("account"),
@@ -121,8 +127,8 @@ def deserialize(data: bytes | str, *, verify_integrity: bool = True) -> ResumeSt
         dest_root_id=migrated.get("dest_root_id"),
         run_id=migrated.get("run_id"),
         copied_ids=copied,
-        folder_map=dict(migrated.get("folder_map") or {}),
-        completed_folders=set(migrated.get("completed_folder_ids") or []),
+        folder_map=dict(raw_folders),
+        completed_folders=set(raw_completed),
         failed_items=failed,
         copied_bytes=int(migrated.get("copied_bytes", 0) or 0),
         created_at=migrated.get("created_at") or now_iso(),
@@ -178,6 +184,7 @@ class ResumeStore:
             log_event(self.logger, logging.INFO, "resume_none_found", parent=parent_id)
             return merged
 
+        failed_by_key: dict[tuple[str, str | None], FailedItem] = {}
         for entry in log_files:
             try:
                 raw = self.client.get_media(entry["id"])
@@ -194,7 +201,9 @@ class ResumeStore:
             for src, dst in state.folder_map.items():
                 merged.folder_map.setdefault(src, dst)
             merged.completed_folders |= state.completed_folders
-            merged.failed_items.extend(state.failed_items)
+            for fi in state.failed_items:
+                key = (fi.effective_source_id or fi.source_id, fi.parent_source_id)
+                failed_by_key[key] = fi
             if entry["name"] == self.own_log_name:
                 self.own_log_file_id = entry["id"]
                 merged.run_id = state.run_id
@@ -204,6 +213,7 @@ class ResumeStore:
                 # folder_map is merged first-wins above (setdefault) so an existing
                 # destination subfolder from any account is reused rather than
                 # duplicated; the copier re-verifies each cached folder before use.
+        merged.failed_items = list(failed_by_key.values())
         log_event(
             self.logger,
             logging.INFO,
@@ -220,7 +230,8 @@ class ResumeStore:
         while True:
             files, page_token = self.client.list_children(parent_id, page_token=page_token)
             for f in files:
-                if str(f.get("name", "")).startswith(LOG_PREFIX):
+                name = str(f.get("name", ""))
+                if name.startswith(LOG_PREFIX) and name.endswith(LOG_SUFFIX):
                     out.append(f)
             if not page_token:
                 break
@@ -274,7 +285,7 @@ class ResumeStore:
                 ap = f.get("appProperties") or {}
                 is_ours = ap.get("copied_by_tool") == TOOL_TAG
                 name = str(f.get("name", ""))
-                is_log = name.startswith(LOG_PREFIX)
+                is_log = name.startswith(LOG_PREFIX) and name.endswith(LOG_SUFFIX)
                 is_report = name == FAILED_REPORT_NAME
                 if is_ours and (is_log or is_report):
                     try:

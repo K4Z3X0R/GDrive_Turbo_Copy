@@ -1,7 +1,7 @@
 # ⚡ GDrive_Turbo_Copy
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ekaznyra/GDrive_Turbo_Copy/blob/main/GDrive_Turbo_Copy.ipynb)
-[![CI](https://github.com/ekaznyra/GDrive_Turbo_Copy/actions/workflows/ci.yml/badge.svg)](https://github.com/ekaznyra/GDrive_Turbo_Copy/actions/workflows/ci.yml)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/K4Z3X0R/GDrive_Turbo_Copy/blob/main/GDrive_Turbo_Copy.ipynb)
+[![CI](https://github.com/K4Z3X0R/GDrive_Turbo_Copy/actions/workflows/ci.yml/badge.svg)](https://github.com/K4Z3X0R/GDrive_Turbo_Copy/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -32,12 +32,12 @@
 
 ## Quick start
 
-**Colab (no install):** open the [notebook](https://colab.research.google.com/github/ekaznyra/GDrive_Turbo_Copy/blob/main/GDrive_Turbo_Copy.ipynb) → run **Install** → paste your **source** and **destination** folder links in **Input** → run **Run**.
+**Colab (no install):** open the [notebook](https://colab.research.google.com/github/K4Z3X0R/GDrive_Turbo_Copy/blob/main/GDrive_Turbo_Copy.ipynb) → run **Install** → paste your **source** and **destination** folder links in **Input** → run **Run**.
 
 **CLI:**
 
 ```bash
-pip install "git+https://github.com/ekaznyra/GDrive_Turbo_Copy.git"
+pip install "git+https://github.com/K4Z3X0R/GDrive_Turbo_Copy.git"
 
 gdrive-turbo-copy \
   --source "https://drive.google.com/drive/folders/SOURCE_ID" \
@@ -51,7 +51,7 @@ Interrupted? Just run the same command again — it resumes and skips what's alr
 
 | Fast 🚀 | Safe 🛡️ |
 |---|---|
-| **Server-side `files.copy`** — Google copies on its servers, zero download/upload bandwidth | **Idempotent**: re-runs detect & skip copied items via `appProperties` even if the log is gone |
+| **Server-side `files.copy`** — Google copies on its servers, zero download/upload bandwidth, verified straight from the copy response (~2x fewer API calls) | **Idempotent**: re-runs detect & skip copied items via `appProperties` even if the log is gone |
 | **Multi-threaded** (1–16 workers) with **adaptive** back-off/recovery | **Post-copy verification** of every file (id / name / MIME / md5 / size) before marking done |
 | **Adaptive rate pacing** (AIMD token bucket): starts at ~10 req/s, auto-tunes down on throttling and back up on success | **Resume log** is schema-versioned, **SHA-256 integrity-hashed**, written atomically |
 | **Global `Retry-After` cooldown** — when Drive says "slow down", *all* workers wait out the window together | **Quota guard** reserves bytes under a lock and **stops gracefully** before the cap |
@@ -122,27 +122,31 @@ flowchart LR
 | [`auth.py`](src/gdrive_turbo_copy/auth.py) | Colab / ADC / service-account auth (lazy imports, no secrets in code) |
 | [`copier.py`](src/gdrive_turbo_copy/copier.py) | The copy engine + pure duplicate detection (`DestinationIndex`) |
 | [`cli.py`](src/gdrive_turbo_copy/cli.py) | Command-line interface |
+| [`colab.py`](src/gdrive_turbo_copy/colab.py) | Colab / Colab Pro+ presets, bounded live log, rotating file log, runtime auto-disconnect |
 
 ## Install
 
 ```bash
 # From the repo
-pip install "git+https://github.com/ekaznyra/GDrive_Turbo_Copy.git"
+pip install "git+https://github.com/K4Z3X0R/GDrive_Turbo_Copy.git"
 
 # For development (editable + tests + linter)
-git clone https://github.com/ekaznyra/GDrive_Turbo_Copy.git
+git clone https://github.com/K4Z3X0R/GDrive_Turbo_Copy.git
 cd GDrive_Turbo_Copy
 pip install -e ".[dev]"
 ```
 
-## Colab usage
+## Colab & Colab Pro+ usage
 
 1. Open the notebook via the **Open In Colab** badge above.
 2. Run the **Install** cell, then fill the **Input** form:
+   - **Chế độ nhanh (Preset)** — pick **⚡ Cân bằng**, **🚀 Colab Pro+ Turbo** (6 workers, `--fast-list`, `--skip-completed-folders`, auto-disconnect), or **🛡️ An toàn**.
    - **Drive của bạn (đích)** — destination folder link (in *your* Drive).
    - **Drive nguồn** — source folder link.
-   - Optional: rate limit, max size (GB), exclude fragments, workers, duplicate-check mode, metadata, fast-list, skip-completed-folders, dry-run.
-3. Run the **Run** cell and authorize Drive access when prompted. Progress streams into a live log panel and a styled result card.
+   - Optional: rate limit, max size (GB), exclude fragments, workers, duplicate-check mode, metadata, fast-list, skip-completed-folders, persistent log file, dry-run, and **auto-disconnect runtime**.
+3. Run the **Run** cell and authorize Drive access when prompted. Progress streams into a bounded live neon log panel, a rotating file log (`/content/gdrive_turbo_copy.log`), and a styled result card.
+
+**Colab Pro+ Background Execution:** enable *Runtime → Background execution* in Colab Pro+ so multi-hour jobs continue even after closing the browser tab. The notebook keeps the live DOM bounded (no browser freeze on reconnect), mirrors key milestones + final summary to plain cell output, writes full rotating logs to disk, and can automatically call `runtime.unassign()` when done to conserve Compute Units.
 
 The notebook is a **thin wrapper** that imports this package, so the Colab UI and the CLI share identical behavior.
 
@@ -175,8 +179,9 @@ or set `GDRIVE_SERVICE_ACCOUNT_FILE=/path/key.json`. No secrets are stored in co
 | `--ignore-default-visibility` | off | Bypass a domain default-sharing policy on the copies. |
 | `--keep-revision-forever` | off | Pin the copy's head revision (binary files; uses storage). |
 | `--fast-list` | off | Batch sibling folders into one list call — faster on wide trees (opt-in). |
-| `--skip-completed-folders` | off | On resume, skip re-listing subtrees copied in full last run (faster resume; won't pick up newly-added files in those subtrees; default-path only). |
+| `--skip-completed-folders` | off | On resume, skip re-listing subtrees copied in full last run (faster resume; won't pick up newly-added files in those subtrees; works with both default and `--fast-list`). |
 | `--dry-run` | off | Preview only. |
+| `--version` | – | Print the package version and exit. |
 
 ## Resume & idempotency
 
@@ -184,7 +189,7 @@ Progress is saved to `.gdrive_copy_resume.<account>.json` in the destination roo
 
 Independently of the log, every copied file carries `appProperties` (`source_file_id`, `source_md5`, `copied_by_tool`) and every created folder carries `source_folder_id`, so re-runs detect and skip already-copied items **even if the log is deleted**. Logs are only cleaned up (moved to **trash**, never permanently deleted) after a fully successful run.
 
-**Fast resume (opt-in):** with `--skip-completed-folders`, the resume log also records which source subtrees were copied **in full** (clean listing, every descendant verified-copied, no failures). On the next run those subtrees are skipped without re-listing — a big time saver on deep trees. The trade-off: a skipped subtree won't pick up files *newly added* to the source since the last run, so leave it off if you re-run to sync new content. It works with both the default traversal and `--fast-list`.
+**Fast resume (opt-in):** with `--skip-completed-folders`, the resume log also records which source subtrees were copied **in full** (clean listing, every descendant verified-copied, no failures). On the next run those subtrees are skipped without re-listing — a big time saver on deep trees. The trade-off: a skipped subtree won't pick up files *newly added* to the source since the last run, so leave it off if you re-run to sync new content. Works with both default traversal and `--fast-list`.
 
 ## Safety & non-goals
 
@@ -215,10 +220,10 @@ Tests mock all Drive calls — **no real credentials are needed**.
 ```bash
 pip install -e ".[dev]"
 pytest -q              # run the suite
-ruff check src tests   # lint
+ruff check .           # lint (code, tests, notebook)
 ```
 
-CI runs the same lint + tests on Python 3.9–3.12.
+CI runs the same lint + tests on Python 3.9–3.13.
 
 ## Limitations
 

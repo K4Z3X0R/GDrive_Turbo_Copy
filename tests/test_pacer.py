@@ -129,3 +129,20 @@ def test_adaptive_throttle_shrinks_burst_capacity():
     assert pacer.capacity == 5.0
     # Tokens are clamped to the new capacity so a lowered rate is enforced.
     assert pacer._tokens <= 5.0
+
+
+def test_adaptive_low_max_rate_never_speeds_up_on_throttle():
+    clock = Clock()
+    pacer = AdaptivePacer(0.5, min_rate=1.0, backoff=0.5, monotonic=clock.monotonic, sleep=clock.sleep)
+    assert pacer.min_rate == 0.5
+    pacer.record_throttle()
+    assert pacer.rate == 0.5  # never exceeds configured max_rate
+
+
+def test_token_bucket_rejects_tokens_exceeding_capacity():
+    import pytest
+
+    clock = Clock()
+    bucket = TokenBucket(10, burst=1.0, monotonic=clock.monotonic, sleep=clock.sleep)
+    with pytest.raises(ValueError):
+        bucket.acquire(2.0)

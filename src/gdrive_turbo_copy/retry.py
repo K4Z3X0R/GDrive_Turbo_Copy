@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import random
 import time
 from dataclasses import dataclass
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from typing import Callable, TypeVar
 
@@ -116,25 +118,34 @@ def parse_retry_after(error: BaseException, *, now: float | None = None) -> floa
     value = None
     try:
         if isinstance(resp, dict):
-            value = resp.get("retry-after") or resp.get("Retry-After")
+            value = resp.get("retry-after")
+            if value is None:
+                value = resp.get("Retry-After")
         else:
             getter = getattr(resp, "get", None)
             if callable(getter):
                 value = getter("retry-after")
+                if value is None:
+                    value = getter("Retry-After")
     except Exception:  # pragma: no cover - defensive
         value = None
-    if not value:
+    if value is None or str(value).strip() == "":
         return None
-    # Numeric delta-seconds.
+    # Numeric delta-seconds (int or float).
     try:
-        return max(0.0, float(int(str(value).strip())))
+        secs = float(str(value).strip())
+        if math.isfinite(secs):
+            return max(0.0, secs)
+        return None
     except (TypeError, ValueError):
         pass
     # HTTP-date.
     try:
-        dt = parsedate_to_datetime(value)
+        dt = parsedate_to_datetime(str(value))
         if dt is None:
             return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
         ref = now if now is not None else time.time()
         return max(0.0, dt.timestamp() - ref)
     except Exception:
@@ -185,6 +196,7 @@ def execute_with_retry(
     ``sleep`` and ``rng`` parameters are injectable for deterministic tests.
     """
     policy = policy or RetryPolicy()
+    max_attempts = max(1, int(policy.max_attempts))
     logger = logger or get_logger("retry")
     attempt = 0
     while True:
@@ -194,7 +206,7 @@ def execute_with_retry(
         except Exception as exc:  # noqa: BLE001 - we classify then re-raise
             cls = classify_error(exc)
             reason, message, status = parse_http_error(exc)
-            if cls is not ErrorClass.TRANSIENT or attempt >= policy.max_attempts:
+            if cls is not ErrorClass.TRANSIENT or attempt >= max_attempts:
                 raise
             retry_after = parse_retry_after(exc)
             delay = (
@@ -207,7 +219,7 @@ def execute_with_retry(
             event = RetryEvent(
                 operation=operation,
                 attempt=attempt,
-                max_attempts=policy.max_attempts,
+                max_attempts=max_attempts,
                 error_class=cls.value,
                 reason=reason or cls.value,
                 status=status,
@@ -221,7 +233,7 @@ def execute_with_retry(
                 "drive_retry",
                 op=operation,
                 attempt=attempt,
-                max_attempts=policy.max_attempts,
+                max_attempts=max_attempts,
                 status=status,
                 reason=event.reason,
                 delay=round(delay, 2),

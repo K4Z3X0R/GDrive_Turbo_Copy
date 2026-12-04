@@ -29,3 +29,15 @@ def test_extract_invalid(url):
 def test_folders_pattern_wins_over_bare():
     url = f"https://drive.google.com/drive/folders/{VALID}"
     assert extract_folder_id(url) == VALID
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com/this-is-a-very-long-blog-slug-not-a-drive-id",
+        f"https://example.com/page?guid={VALID}",
+        f"https://example.com/page?session_id={VALID}",
+    ],
+)
+def test_rejects_unrelated_urls_and_suffix_id_params(url):
+    assert extract_folder_id(url) is None

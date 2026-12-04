@@ -6,6 +6,7 @@ directly in unit tests.
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
@@ -47,7 +48,7 @@ APPPROP_MAX_ENTRIES = 30
 
 
 def now_iso() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%S")
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def validate_app_properties(props: dict[str, str]) -> None:
@@ -187,18 +188,22 @@ class CopyConfig:
             errors.append("Destination link must not be empty.")
         elif not extract_folder_id(self.dest_link):
             errors.append("Destination link is invalid (no folder id found).")
-        if not (1 <= self.workers <= MAX_WORKERS):
+        if isinstance(self.workers, bool) or not (1 <= self.workers <= MAX_WORKERS):
             errors.append(f"workers must be between 1 and {MAX_WORKERS} (got {self.workers}).")
-        if self.max_copy_size_gb < 0:
-            errors.append(f"max_copy_size_gb must be >= 0 (got {self.max_copy_size_gb}).")
-        if self.max_tps < 0:
-            errors.append(f"max_tps must be >= 0 (got {self.max_tps}).")
+        if not math.isfinite(self.max_copy_size_gb) or self.max_copy_size_gb < 0:
+            errors.append(f"max_copy_size_gb must be a finite number >= 0 (got {self.max_copy_size_gb}).")
+        if not math.isfinite(self.max_tps) or self.max_tps < 0:
+            errors.append(f"max_tps must be a finite number >= 0 (got {self.max_tps}).")
         if self.from_page < 0:
             errors.append(f"from_page must be >= 0 (got {self.from_page}).")
         if self.to_page < 0:
             errors.append(f"to_page must be >= 0 (got {self.to_page}).")
         if self.from_page and self.to_page and self.from_page > self.to_page:
             errors.append(f"from_page ({self.from_page}) must be <= to_page ({self.to_page}).")
+        if self.verify_mode is VerifyMode.NAME_ONLY and not self.allow_name_only:
+            errors.append(
+                "verify_mode='name_only' is unsafe and requires allow_name_only=True (--allow-name-only)."
+            )
         return errors
 
 

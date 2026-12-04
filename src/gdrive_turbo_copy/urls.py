@@ -6,10 +6,10 @@ import re
 
 _PATTERNS = [
     re.compile(r"folders/([A-Za-z0-9_-]{10,})"),
-    re.compile(r"id=([A-Za-z0-9_-]{10,})"),
+    re.compile(r"(?:[?&]|^)id=([A-Za-z0-9_-]{10,})"),
     re.compile(r"/d/([A-Za-z0-9_-]{10,})"),
 ]
-_BARE_ID = re.compile(r"([A-Za-z0-9_-]{25,})")
+_BARE_ID = re.compile(r"^[A-Za-z0-9_-]{25,}$")
 
 
 def extract_folder_id(url: str | None) -> str | None:
@@ -23,5 +23,5 @@ def extract_folder_id(url: str | None) -> str | None:
         match = pattern.search(url)
         if match:
             return match.group(1)
-    match = _BARE_ID.search(url)
+    match = _BARE_ID.fullmatch(url)
     return match.group(0) if match else None

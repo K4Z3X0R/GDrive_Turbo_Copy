@@ -53,6 +53,8 @@ class TokenBucket:
         """Block until ``tokens`` are available; return the seconds slept."""
         if self.rate <= 0:
             return 0.0
+        if tokens > self.capacity:
+            raise ValueError(f"Requested {tokens} tokens exceeds bucket capacity {self.capacity}.")
         slept_total = 0.0
         # Epsilon guards against floating-point dust (e.g. 0.2*5 landing just
         # below 1.0) causing an asymptotic spin that never quite reaches the
@@ -100,7 +102,9 @@ class AdaptivePacer(TokenBucket):
     ) -> None:
         super().__init__(max_rate, burst=max(1.0, max_rate), monotonic=monotonic, sleep=sleep)
         self.max_rate = float(max_rate)
-        self.min_rate = max(0.1, float(min_rate))
+        # Never let min_rate exceed max_rate: a low user ceiling like --max-tps 0.5
+        # must stay <= 0.5 on throttle instead of speeding up to 1.0.
+        self.min_rate = min(self.max_rate, max(0.1, float(min_rate))) if self.max_rate > 0 else 0.0
         self._backoff = float(backoff)
         self._recover_step = float(recover_step)
         self._recover_after = max(1, int(recover_after))

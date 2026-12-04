@@ -57,3 +57,51 @@ def test_unresolvable_shortcut_is_recorded_as_failed():
     reasons = {fi.reason for fi in result.failed_items}
     assert "cannotAccessShortcutTarget" in reasons
     assert not result.fully_ok  # failures keep the run from being "fully ok"
+
+
+def test_chained_shortcut_resolves_and_preserves_metadata():
+    c = FakeDriveClient()
+    src_root = c.add_folder("SourceRoot")
+    dst_parent = c.add_folder("DestParent")
+    vault = c.add_folder("Vault")
+    target = c.add_file(
+        "real.txt", vault, size=5, md5="m", mime="text/plain",
+        modified="2023-05-06T07:08:09.000Z", description="chained doc",
+    )
+    sc_mid = c.add_shortcut("mid.txt", vault, target)
+    sc_top = c.add_shortcut("top.txt", src_root, sc_mid)
+
+    result = Copier(c, _config(c, src_root, dst_parent)).run()
+
+    assert result.completed and result.copied_count == 1
+    copies = [
+        n for n in c.nodes.values()
+        if (n.get("appProperties") or {}).get("source_shortcut_id") == sc_top
+    ]
+    assert len(copies) == 1
+    assert copies[0]["name"] == "top.txt"
+    assert copies[0]["appProperties"]["source_file_id"] == target
+    assert c.last_copy_body["modifiedTime"] == "2023-05-06T07:08:09.000Z"
+    assert c.last_copy_body["description"] == "chained doc"
+
+
+def test_shortcut_to_trashed_target_recorded_as_failed():
+    class _TrashedMetaClient(FakeDriveClient):
+        def get_metadata(self, file_id, *, fields=None):
+            node = self.nodes.get(file_id)
+            if node is not None and node.get("trashed"):
+                return dict(node)  # real Drive API returns trashed=True metadata
+            return super().get_metadata(file_id, fields=fields)
+
+    c = _TrashedMetaClient()
+    src_root = c.add_folder("SourceRoot")
+    dst_parent = c.add_folder("DestParent")
+    vault = c.add_folder("Vault")
+    target = c.add_file("gone.txt", vault, size=5, md5="m", mime="text/plain")
+    c.trash_file(target)
+    c.add_shortcut("link.txt", src_root, target)
+
+    result = Copier(c, _config(c, src_root, dst_parent)).run()
+
+    assert result.copied_count == 0
+    assert any(fi.reason == "cannotAccessShortcutTarget" for fi in result.failed_items)

@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 
 from .logging_utils import get_logger, log_event
 from .models import (
+    FOLDER_MIME,
     GIB,
     MAX_SINGLE_FILE_COPY_GB,
     RATE_LIMIT_STOP_THRESHOLD,
@@ -133,6 +134,7 @@ class _FolderNode:
 
     listing_ok: bool = True
     eligible: bool = True
+    traversed: bool = False
     file_eff_ids: set[str] = field(default_factory=set)
     subfolder_ids: set[str] = field(default_factory=set)
 
@@ -158,6 +160,7 @@ class Copier:
         self.run_id = run_id or generate_run_id()
 
         self._lock = threading.RLock()
+        self._save_lock = threading.Lock()
         self._stop = threading.Event()
         self._state = ResumeState(run_id=self.run_id)
         self._result = CopyResult(dry_run=config.dry_run)
@@ -217,12 +220,20 @@ class Copier:
             return self._result
 
         try:
-            src_meta = self.client.get_metadata(source_id, fields="id,name,mimeType")
+            src_meta = self.client.get_metadata(source_id, fields="id,name,mimeType,trashed")
         except Exception as exc:
             self._result.stop_reason = f"Cannot access source folder: {exc}"
             log_event(self.log, logging.ERROR, "source_inaccessible", error=str(exc))
             return self._result
         src_root = DriveFile.from_api(src_meta)
+        if src_root.trashed:
+            self._result.stop_reason = "Source folder is in the trash."
+            log_event(self.log, logging.ERROR, "source_inaccessible", error=self._result.stop_reason)
+            return self._result
+        if src_root.mime_type and not src_root.is_folder:
+            self._result.stop_reason = f"Source is not a folder (mimeType={src_root.mime_type!r})."
+            log_event(self.log, logging.ERROR, "source_inaccessible", error=self._result.stop_reason)
+            return self._result
 
         try:
             dest_root_id = self._get_or_create_folder(
@@ -256,13 +267,23 @@ class Copier:
             root_children = self._list_children(
                 source_id, cfg.from_page, cfg.to_page, parent_source_id=source_id
             )
-            self._record_tree_node(source_id, root_children)
+            self._record_tree_node(
+                source_id, root_children, partial=bool(cfg.from_page or cfg.to_page)
+            )
             log_event(self.log, logging.INFO, "root_listed", items=len(root_children))
-            self._process_level(dest_root_id, root_children, {source_id}, parent_source_id=source_id)
+            if root_children and not self._stop.is_set():
+                self._process_level(dest_root_id, root_children, {source_id}, parent_source_id=source_id)
+            elif not root_children and not self._stop.is_set():
+                self._mark_tree_traversed(source_id)
             self._drain_futures()
             completed = not self._stop.is_set()
         except QuotaStopped:
             completed = False
+        except BaseException:
+            # Ensure queued worker futures bail out immediately on KeyboardInterrupt
+            # instead of running to completion during executor.shutdown(wait=True).
+            self._set_stop("Interrupted; progress saved to the resume log.")
+            raise
         finally:
             if self._executor is not None:
                 self._executor.shutdown(wait=True)
@@ -275,15 +296,19 @@ class Copier:
 
         return self._finalize(dest_root_id, completed)
 
+    def _set_stop(self, reason: str) -> None:
+        with self._lock:
+            if not self._result.stop_reason:
+                self._result.stop_reason = reason
+        self._stop.set()
+
     def request_stop(self, reason: str | None = None) -> None:
         """Signal the run to stop ASAP (e.g. from a SIGINT/SIGTERM handler).
 
         The traversal breaks at the next check and ``run()``'s finally block
         force-saves the resume log, so no copied-but-unlogged work is lost.
         """
-        if not self._result.stop_reason:
-            self._result.stop_reason = reason or "Stop requested; progress saved to the resume log."
-        self._stop.set()
+        self._set_stop(reason or "Stop requested; progress saved to the resume log.")
 
     def _preflight(self, dest_parent_id: str) -> str | None:
         """Return an error string if the destination parent is clearly unusable.
@@ -299,6 +324,8 @@ class Copier:
             return f"Cannot access destination folder: {exc}"
         if meta.get("trashed"):
             return "Destination folder is in the trash."
+        if meta.get("mimeType") and meta.get("mimeType") != FOLDER_MIME:
+            return f"Destination is not a folder (mimeType={meta.get('mimeType')!r})."
         caps = meta.get("capabilities")
         if isinstance(caps, dict) and caps.get("canAddChildren") is False:
             return "You do not have permission to add files to the destination folder."
@@ -325,6 +352,8 @@ class Copier:
                 self._handle_container(dest_parent_id, src, index, visited, parent_source_id)
             else:
                 self._submit_file(dest_parent_id, src, index, parent_source_id)
+        if not self._stop.is_set():
+            self._mark_tree_traversed(parent_source_id)
 
     def _process_level_fast(
         self,
@@ -357,42 +386,45 @@ class Copier:
                 else:
                     self._copy_file(dest_parent_id, target, index, parent_source_id, shortcut_id=src.id)
             elif src.is_folder:
-                # Fast resume: skip a subtree copied in full on a prior run
-                # (opt-in). Mirrors the default path so --fast-list and
-                # --skip-completed-folders compose instead of the latter being
-                # silently ignored. Real folders only (never shortcut targets).
-                if (
-                    self.config.skip_completed_folders
-                    and src.id in self._state.completed_folders
-                ):
-                    with self._lock:
-                        self._result.skipped_complete_folders += 1
-                    log_event(self.log, logging.INFO, "folder_skip_complete", name=src.name, id=src.id)
-                    continue
                 self._enqueue_folder(src, None, dest_parent_id, visited, parent_source_id, pending)
             else:
                 self._submit_file(dest_parent_id, src, index, parent_source_id)
 
         if not pending or self._stop.is_set():
+            if not self._stop.is_set():
+                self._mark_tree_traversed(parent_source_id)
             return
         child_map = self._batched_list([f for (f, _, _) in pending])
         for folder, _shortcut_id, sub_dest_id in pending:
             if self._stop.is_set():
                 break
-            kids = child_map.get(folder.id, [])
-            # Record structure so a fully-copied subtree can be detected at the
-            # end of the run for fast resume (no-op unless the flag is on).
+            if folder.id not in child_map:
+                continue
+            kids = child_map[folder.id]
             self._record_tree_node(folder.id, kids)
             if kids and (sub_dest_id or self.config.dry_run):
                 self._process_level(
                     sub_dest_id, kids, visited | {folder.id}, parent_source_id=folder.id
                 )
+            elif not kids and (sub_dest_id or self.config.dry_run):
+                self._mark_tree_traversed(folder.id)
+        if not self._stop.is_set():
+            self._mark_tree_traversed(parent_source_id)
 
     def _enqueue_folder(
         self, folder, shortcut_id, dest_parent_id, visited, parent_source_id, pending
     ) -> None:
         if folder.id in visited:
             log_event(self.log, logging.WARNING, "shortcut_loop_skipped", folder=folder.name, id=folder.id)
+            return
+        if (
+            self.config.skip_completed_folders
+            and shortcut_id is None
+            and folder.id in self._state.completed_folders
+        ):
+            with self._lock:
+                self._result.skipped_complete_folders += 1
+            log_event(self.log, logging.INFO, "folder_skip_complete", name=folder.name, id=folder.id)
             return
         log_event(self.log, logging.INFO, "folder_enter", name=folder.name)
         try:
@@ -422,6 +454,10 @@ class Copier:
             if self._stop.is_set():
                 break
             group = ids[i : i + batch]
+            if len(group) == 1:
+                # No batching benefit for a single folder; avoid flaky OR + empty re-list.
+                result[group[0]] = self._list_children(group[0], 0, 0, parent_source_id=group[0])
+                continue
             batched: dict[str, list[DriveFile]] | None
             try:
                 batched = self._list_multi_pages(group)
@@ -538,10 +574,14 @@ class Copier:
             return
         children = self._list_children(folder.id, 0, 0, parent_source_id=folder.id)
         self._record_tree_node(folder.id, children)
+        if self._stop.is_set():
+            return
         if children and (sub_dest_id or self.config.dry_run):
             self._process_level(
                 sub_dest_id, children, visited | {folder.id}, parent_source_id=folder.id
             )
+        elif not children and (sub_dest_id or self.config.dry_run):
+            self._mark_tree_traversed(folder.id)
 
     # -- file copy ----------------------------------------------------------
 
@@ -603,17 +643,16 @@ class Copier:
 
         # 1) Resume-log fast path: trust only if confirmed by appProperties at dest.
         with self._lock:
-            already = eff_id in self._state.copied_ids
-        if already:
-            with self._lock:
+            existing = None
+            if eff_id in self._state.copied_ids:
                 existing = index.pop_by_app_prop(eff_id)
                 if existing is not None:
                     self._result.skipped_count += 1
                 else:
                     self._state.copied_ids.discard(eff_id)
-            if existing is not None:
-                self._reconcile_failed(eff_id, src)
-                return
+        if existing is not None:
+            self._reconcile_failed(eff_id, src)
+            return
 
         # 2) Detect a matching file already at the destination.
         with self._lock:
@@ -647,20 +686,8 @@ class Copier:
                 self._result.would_copy_bytes += size
             return
 
-        # 3) Quota / size guard: reserve bytes *under the lock* before copying so
-        #    concurrent workers cannot collectively overshoot the budget.
-        with self._lock:
-            projected = self._run_bytes + size
-            if self.config.max_copy_size_gb > 0 and projected > self.config.max_copy_size_gb * GIB:
-                self._result.stop_reason = (
-                    f"Reached max copy size {self.config.max_copy_size_gb} GB before copying "
-                    f"'{src.name}' ({size / GIB:.2f} GB). Re-run later to continue from the resume log."
-                )
-                self._stop.set()
-                raise QuotaStopped(self._result.stop_reason)
-            self._run_bytes += size  # reserve
-
-        # 4) Server-side copy with idempotency appProperties + metadata fidelity.
+        # 3) Prepare copy payload and validate appProperties *before* reserving
+        #    quota bytes so a validation error can never leak a reservation.
         app_props = {
             "source_file_id": src.id,
             "source_md5": src.md5 or "",
@@ -681,6 +708,20 @@ class Copier:
                 body["createdTime"] = src.created_time
             if src.description:
                 body["description"] = src.description
+
+        # 4) Quota / size guard: reserve bytes *under the lock* before copying so
+        #    concurrent workers cannot collectively overshoot the budget.
+        with self._lock:
+            projected = self._run_bytes + size
+            if self.config.max_copy_size_gb > 0 and projected > self.config.max_copy_size_gb * GIB:
+                reason = (
+                    f"Reached max copy size {self.config.max_copy_size_gb} GB before copying "
+                    f"'{src.name}' ({size / GIB:.2f} GB). Re-run later to continue from the resume log."
+                )
+                self._set_stop(reason)
+                raise QuotaStopped(reason)
+            self._run_bytes += size  # reserve
+
         try:
             created = self.client.copy_file(
                 src.id, body,
@@ -688,6 +729,7 @@ class Copier:
                 keep_revision_forever=self.config.keep_revision_forever,
             )
         except QuotaStopped:
+            self._release_reservation(size)
             raise
         except Exception as exc:  # noqa: BLE001
             self._release_reservation(size)
@@ -713,18 +755,18 @@ class Copier:
         if classify_error(exc) is not ErrorClass.FATAL_QUOTA:
             return
         reason, message, _ = parse_http_error(exc)
-        self._result.stop_reason = (
+        stop_msg = (
             f"Daily Drive copy/upload quota hit while {context}: "
             f"{reason or 'quotaExceeded'} — {message}. Re-run after the quota resets (~24h); "
             f"the resume log preserves progress."
         )
-        self._stop.set()
+        self._set_stop(stop_msg)
         if self._state.dest_root_id and not self.config.dry_run:
             try:
                 self._save_log(force=True)
             except Exception:  # pragma: no cover
                 pass
-        raise QuotaStopped(self._result.stop_reason)
+        raise QuotaStopped(stop_msg)
 
     def _handle_copy_exception(self, exc, src, parent_source_id, shortcut_id, eff_id) -> None:
         self._raise_if_fatal_quota(exc, f"copying '{src.name}'")
@@ -743,19 +785,19 @@ class Copier:
                 self._consec_rate_fail += 1
                 tripped = self._consec_rate_fail >= RATE_LIMIT_STOP_THRESHOLD
             if tripped:
-                self._result.stop_reason = (
+                stop_msg = (
                     f"{RATE_LIMIT_STOP_THRESHOLD} consecutive copy operations were rate-limited "
                     f"(reason={reason or 'rateLimitExceeded'}); likely the daily/server-side-copy "
                     f"cap. Stopping gracefully — re-run after the quota resets (~24h); the resume "
                     f"log preserves progress."
                 )
-                self._stop.set()
+                self._set_stop(stop_msg)
                 if self._state.dest_root_id and not self.config.dry_run:
                     try:
                         self._save_log(force=True)
                     except Exception:  # pragma: no cover
                         pass
-                raise QuotaStopped(self._result.stop_reason)
+                raise QuotaStopped(stop_msg)
         else:
             with self._lock:
                 self._consec_rate_fail = 0
@@ -772,12 +814,12 @@ class Copier:
         new_id = created.get("id") if isinstance(created, dict) else None
         if not new_id:
             return False, "copy returned no file id"
-        # Verify straight from the copy response when it carries the fields we
-        # need — this saves one metadata GET per file, ~halving API calls under
-        # Drive's low write ceiling. Fall back to a fetch only if a field we
-        # must check is absent (older/partial responses).
+        # Verify straight from the copy response when it carries all required
+        # fields — saves one metadata GET per file (~halving API calls under
+        # Drive's low write ceiling). Fall back to get_metadata only when a
+        # required field (e.g. md5Checksum) is absent from the response.
         dst = DriveFile.from_api(created)
-        if not self._response_verifiable(dst, src):
+        if not self._response_verifiable(dst, src, shortcut_id):
             try:
                 meta = self.client.get_metadata(
                     new_id, fields="id,name,mimeType,size,md5Checksum,appProperties"
@@ -788,22 +830,25 @@ class Copier:
         return self._compare_copy(dst, src, shortcut_id)
 
     @staticmethod
-    def _response_verifiable(dst: DriveFile, src: DriveFile) -> bool:
+    def _response_verifiable(
+        dst: DriveFile, src: DriveFile, shortcut_id: str | None = None
+    ) -> bool:
         """True if ``dst`` (from the copy response) carries enough to verify.
 
-        Name, MIME and the idempotency appProperty are always required; a
-        checksum/size is required only for binary files (native Docs/Sheets have
-        neither). When md5 is expected but missing we defer to a metadata fetch
-        so the strong check is never silently downgraded to size-only.
+        Name, MIME, and idempotency appProperties are always required; checksum
+        and size are required for binary files when present on the source so
+        verification is never silently downgraded.
         """
         if not dst.name or not dst.mime_type or "source_file_id" not in dst.app_properties:
             return False
+        if shortcut_id and "source_shortcut_id" not in dst.app_properties:
+            return False
         if src.is_google_native or (src.md5 is None and src.size is None):
             return True
-        if src.md5:
-            return dst.md5 is not None
-        if src.size is not None:
-            return dst.size is not None
+        if src.md5 and dst.md5 is None:
+            return False
+        if src.size is not None and dst.size is None:
+            return False
         return True
 
     def _compare_copy(
@@ -882,9 +927,10 @@ class Copier:
         key_val = shortcut_id or source_folder_id
         if not key_val:
             return None
+        esc_parent = parent_id.replace("\\", "\\\\").replace("'", "\\'")
         esc = key_val.replace("\\", "\\\\").replace("'", "\\'")
         query = (
-            f"'{parent_id}' in parents and trashed = false "
+            f"'{esc_parent}' in parents and trashed = false "
             f"and mimeType = 'application/vnd.google-apps.folder' "
             f"and appProperties has {{ key='{key_name}' and value='{esc}' }}"
         )
@@ -921,20 +967,33 @@ class Copier:
             return False
         return df.app_properties.get(key_name) == effective_key
 
-    def _resolve_shortcut(self, src: DriveFile) -> DriveFile | None:
-        if not src.shortcut_target_id:
-            return None
-        try:
-            meta = self.client.get_metadata(
-                src.shortcut_target_id,
-                fields="id,name,mimeType,size,md5Checksum,shortcutDetails",
-            )
-        except Exception as exc:  # noqa: BLE001
-            log_event(self.log, logging.WARNING, "shortcut_unresolved", name=src.name, error=str(exc))
-            return None
-        target = DriveFile.from_api(meta)
-        target.name = src.name  # keep the shortcut's display name
-        return target
+    def _resolve_shortcut(self, src: DriveFile, *, max_hops: int = 5) -> DriveFile | None:
+        target_id = src.shortcut_target_id
+        seen: set[str] = {src.id}
+        for _ in range(max_hops):
+            if not target_id or target_id in seen:
+                return None
+            seen.add(target_id)
+            try:
+                meta = self.client.get_metadata(
+                    target_id,
+                    fields="id,name,mimeType,size,md5Checksum,shortcutDetails,"
+                    "trashed,modifiedTime,createdTime,description",
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._raise_if_fatal_quota(exc, f"resolving shortcut '{src.name}'")
+                log_event(self.log, logging.WARNING, "shortcut_unresolved", name=src.name, error=str(exc))
+                return None
+            target = DriveFile.from_api(meta)
+            if target.trashed:
+                log_event(self.log, logging.WARNING, "shortcut_target_trashed", name=src.name, target=target.id)
+                return None
+            if not target.is_shortcut:
+                target.name = src.name  # keep the shortcut's display name
+                return target
+            target_id = target.shortcut_target_id
+        log_event(self.log, logging.WARNING, "shortcut_chain_too_deep", name=src.name, max_hops=max_hops)
+        return None
 
     def _is_descendant_of(self, candidate_id: str, ancestor_id: str, *, max_nodes: int = 200) -> bool:
         if not candidate_id or not ancestor_id:
@@ -975,9 +1034,9 @@ class Copier:
                 )
             except Exception as exc:  # noqa: BLE001
                 if classify_error(exc) is ErrorClass.FATAL_QUOTA:
-                    self._result.stop_reason = f"Quota hit while listing {folder_id}: {exc}"
-                    self._stop.set()
-                    raise QuotaStopped(self._result.stop_reason) from exc
+                    stop_msg = f"Quota hit while listing {folder_id}: {exc}"
+                    self._set_stop(stop_msg)
+                    raise QuotaStopped(stop_msg) from exc
                 reason, message, _ = parse_http_error(exc)
                 self._record_failed(
                     DriveFile(id=folder_id, name=f"[folder:{folder_id}]", mime_type="application/vnd.google-apps.folder"),
@@ -1007,9 +1066,11 @@ class Copier:
                 files, page_token = self.client.list_children(dest_folder_id, page_token=page_token)
             except Exception as exc:  # noqa: BLE001
                 if classify_error(exc) is ErrorClass.FATAL_QUOTA:
-                    self._result.stop_reason = f"Quota hit while indexing destination: {exc}"
-                    self._stop.set()
-                    raise QuotaStopped(self._result.stop_reason) from exc
+                    stop_msg = f"Quota hit while indexing destination: {exc}"
+                    self._set_stop(stop_msg)
+                    raise QuotaStopped(stop_msg) from exc
+                with self._lock:
+                    self._result.had_listing_errors = True
                 log_event(self.log, logging.WARNING, "index_failed", folder=dest_folder_id, error=str(exc))
                 break
             items.extend(DriveFile.from_api(f) for f in files)
@@ -1019,7 +1080,9 @@ class Copier:
 
     # -- bookkeeping --------------------------------------------------------
 
-    def _record_tree_node(self, folder_id: str, children: list[DriveFile]) -> None:
+    def _record_tree_node(
+        self, folder_id: str, children: list[DriveFile], *, partial: bool = False
+    ) -> None:
         """Record a folder's direct children so a fully-copied subtree can be
         detected at the end of the run. No-op unless fast resume is enabled.
 
@@ -1028,7 +1091,10 @@ class Copier:
         """
         if not self.config.skip_completed_folders:
             return
-        node = _FolderNode(listing_ok=folder_id not in self._listing_error_folders)
+        node = _FolderNode(
+            listing_ok=folder_id not in self._listing_error_folders,
+            eligible=not partial,
+        )
         for src in children:
             if src.is_shortcut:
                 node.eligible = False
@@ -1038,6 +1104,14 @@ class Copier:
                 node.file_eff_ids.add(src.id)
         with self._lock:
             self._tree[folder_id] = node
+
+    def _mark_tree_traversed(self, folder_id: str) -> None:
+        if not self.config.skip_completed_folders:
+            return
+        with self._lock:
+            node = self._tree.get(folder_id)
+            if node is not None:
+                node.traversed = True
 
     def _compute_completed_folders(self) -> set[str]:
         """Return source folders whose entire subtree was verified-copied this run.
@@ -1059,6 +1133,8 @@ class Copier:
         memo: dict[str, bool] = {}
 
         def is_complete(fid: str, stack: frozenset[str]) -> bool:
+            if fid in failed_ids:
+                return False
             if fid in known:  # already proven complete on a prior run (may be skipped now)
                 return True
             if fid in memo:
@@ -1066,7 +1142,7 @@ class Copier:
             if fid in stack:  # shortcut/parent cycle guard: don't recurse forever
                 return False
             node = self._tree.get(fid)
-            if node is None or not node.listing_ok or not node.eligible:
+            if node is None or not node.listing_ok or not node.eligible or not node.traversed:
                 memo[fid] = False
                 return False
             ok = all(eid in copied and eid not in failed_ids for eid in node.file_eff_ids)
@@ -1088,10 +1164,11 @@ class Copier:
             self._copied_session += 1
             self._consec_rate_fail = 0  # a success breaks the rate-limit streak
             session = self._copied_session
+            total_bytes = self._state.copied_bytes
         if session % self._progress_every == 0:
             log_event(
                 self.log, logging.INFO, "progress",
-                copied=session, gb=round(self._state.copied_bytes / GIB, 2),
+                copied=session, gb=round(total_bytes / GIB, 2),
             )
         self._maybe_flush()
 
@@ -1116,16 +1193,39 @@ class Copier:
             source_shortcut_id=kw.get("source_shortcut_id"),
             effective_source_id=kw.get("effective_source_id"),
         )
+        keys = {
+            k
+            for k in (
+                item.effective_source_id,
+                item.source_id,
+                item.source_shortcut_id,
+                item.shortcut_target_id,
+            )
+            if k
+        }
         with self._lock:
-            self._state.failed_items.append(item)
+            if self._result.previous_failed_items and keys:
+                self._result.previous_failed_items = [
+                    f
+                    for f in self._result.previous_failed_items
+                    if not (
+                        f.effective_source_id in keys
+                        or f.source_id in keys
+                        or f.source_shortcut_id in keys
+                        or f.shortcut_target_id in keys
+                    )
+                ]
             self._result.failed_items.append(item)
+            self._state.failed_items = (
+                list(self._result.previous_failed_items) + list(self._result.failed_items)
+            )
         log_event(self.log, logging.WARNING, "item_failed", name=src.name, reason=reason)
 
     def _reconcile_failed(self, eff_id: str, src: DriveFile) -> None:
-        if not self._result.previous_failed_items:
-            return
-        keys = {k for k in (eff_id, src.id) if k}
         with self._lock:
+            if not self._result.previous_failed_items:
+                return
+            keys = {k for k in (eff_id, src.id) if k}
             self._result.previous_failed_items = [
                 f
                 for f in self._result.previous_failed_items
@@ -1136,9 +1236,9 @@ class Copier:
                     or f.shortcut_target_id in keys
                 )
             ]
-            self._state.failed_items = list(self._result.previous_failed_items) + [
-                f for f in self._state.failed_items if f not in self._result.previous_failed_items
-            ]
+            self._state.failed_items = (
+                list(self._result.previous_failed_items) + list(self._result.failed_items)
+            )
 
     def _flush_threshold(self) -> int:
         """How many changes to batch before rewriting the resume log.
@@ -1146,8 +1246,8 @@ class Copier:
         The whole log is re-serialized and re-uploaded on every flush, so a
         fixed cadence makes total upload volume grow quadratically with the
         number of copied files. Widening the interval as the log grows keeps
-        that volume roughly linear while still bounding how much progress a
-        crash can lose. Must be called while holding ``self._lock``.
+        that volume roughly linear while bounding progress lost on crash.
+        Must be called while holding ``self._lock``.
         """
         n = len(self._state.copied_ids)
         if n >= 50_000:
@@ -1169,16 +1269,37 @@ class Copier:
     def _save_log(self, *, force: bool) -> None:
         if self.config.dry_run or not self._state.dest_root_id:
             return
-        with self._lock:
-            if not force and self._dirty < self._flush_threshold():
-                return
-            self._dirty = 0
-        try:
-            self.resume.save(self._state)
-        except Exception as exc:  # noqa: BLE001
-            self._result.log_save_failed = True
-            self._result.log_save_error = str(exc)
-            log_event(self.log, logging.ERROR, "log_save_failed", error=str(exc))
+        with self._save_lock:
+            with self._lock:
+                if not force and self._dirty < self._flush_threshold():
+                    return
+                self._dirty = 0
+                snapshot = ResumeState(
+                    schema_version=self._state.schema_version,
+                    account=self._state.account,
+                    source_root_id=self._state.source_root_id,
+                    dest_root_id=self._state.dest_root_id,
+                    run_id=self._state.run_id,
+                    copied_ids=set(self._state.copied_ids),
+                    folder_map=dict(self._state.folder_map),
+                    completed_folders=set(self._state.completed_folders),
+                    failed_items=list(self._state.failed_items),
+                    copied_bytes=self._state.copied_bytes,
+                    created_at=self._state.created_at,
+                    updated_at=self._state.updated_at,
+                )
+            try:
+                self.resume.save(snapshot)
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    self._result.log_save_failed = True
+                    self._result.log_save_error = str(exc)
+                log_event(self.log, logging.ERROR, "log_save_failed", error=str(exc))
+            else:
+                with self._lock:
+                    self._state.updated_at = snapshot.updated_at
+                    self._result.log_save_failed = False
+                    self._result.log_save_error = None
 
     def _drain_futures(self) -> None:
         if self._executor is None:
@@ -1213,6 +1334,7 @@ class Copier:
         if loaded.created_at:
             self._state.created_at = loaded.created_at
         self._result.previous_failed_items = list(loaded.failed_items)
+        self._state.failed_items = list(loaded.failed_items)
 
     # -- finalize -----------------------------------------------------------
 
