@@ -20,7 +20,8 @@
 - [How a copy works](#how-a-copy-works)
 - [Architecture](#architecture)
 - [Install](#install)
-- [Colab usage](#colab-usage)
+- [Local Web UI Cockpit](#local-web-ui-cockpit)
+- [Colab & Colab Pro+ usage](#colab--colab-pro-usage)
 - [CLI usage](#cli-usage)
 - [Resume & idempotency](#resume--idempotency)
 - [Safety & non-goals](#safety--non-goals)
@@ -33,6 +34,13 @@
 ## Quick start
 
 **Colab (no install):** open the [notebook](https://colab.research.google.com/github/K4Z3X0R/GDrive_Turbo_Copy/blob/main/GDrive_Turbo_Copy.ipynb) → run **Install** → paste your **source** and **destination** folder links in **Input** → run **Run**.
+
+**Local Web UI Cockpit (Desktop / VPS):**
+
+```bash
+pip install "git+https://github.com/K4Z3X0R/GDrive_Turbo_Copy.git"
+gdrive-turbo-copy --web    # opens http://127.0.0.1:8765 with Multi-Job Queue + Live Dashboard
+```
 
 **CLI:**
 
@@ -123,6 +131,7 @@ flowchart LR
 | [`auth.py`](src/gdrive_turbo_copy/auth.py) | Colab / ADC / service-account auth (lazy imports, no secrets in code) |
 | [`copier.py`](src/gdrive_turbo_copy/copier.py) | The copy engine + pure duplicate detection (`DestinationIndex`) |
 | [`cli.py`](src/gdrive_turbo_copy/cli.py) | Command-line interface |
+| [`web.py`](src/gdrive_turbo_copy/web.py) | Local Web UI Cockpit server (stdlib HTTP + SSE, multi-job queue, CSRF token) |
 | [`colab.py`](src/gdrive_turbo_copy/colab.py) | Colab / Colab Pro+ presets, bounded live log, rotating file log, runtime auto-disconnect |
 
 ## Install
@@ -131,11 +140,30 @@ flowchart LR
 # From the repo
 pip install "git+https://github.com/K4Z3X0R/GDrive_Turbo_Copy.git"
 
+# Optional: add Desktop OAuth browser login support (client_secrets.json -> saved token.json)
+pip install "gdrive-turbo-copy[desktop] @ git+https://github.com/K4Z3X0R/GDrive_Turbo_Copy.git"
+
 # For development (editable + tests + linter)
 git clone https://github.com/K4Z3X0R/GDrive_Turbo_Copy.git
 cd GDrive_Turbo_Copy
 pip install -e ".[dev]"
 ```
+
+## Local Web UI Cockpit
+
+Run the built-in browser dashboard locally with **zero extra web-framework dependencies** (stdlib HTTP + Server-Sent Events):
+
+```bash
+gdrive-turbo-copy --web
+# or
+gdrive-turbo-copy-web --port 8765
+```
+
+Features:
+- **Multi-Job Queue (Single & Batch)**: paste one pair or 20 lines of `SOURCE | DEST | LABEL` and run them sequentially without clashing on Drive's per-account TPS cap.
+- **Live SSE Telemetry**: real-time Copied/Skipped/Failed counts, GB volume, MB/s throughput, active AIMD pacer TPS, inline failed-item list, and filterable live logs.
+- **Safe Local Control**: Stop queued or running jobs gracefully (saving the resume log), 1-click **Retry / Resume**, persistent local job history, `127.0.0.1`-only default bind, and per-session CSRF token protection.
+- **Desktop Auth**: works with `gcloud auth application-default login`, `GDRIVE_SERVICE_ACCOUNT_FILE`, or 1-time Desktop OAuth (`--client-secrets path/to/client_secrets.json`, cached in `~/.gdrive_turbo_copy/token.json`).
 
 ## Colab & Colab Pro+ usage
 
@@ -181,6 +209,8 @@ or set `GDRIVE_SERVICE_ACCOUNT_FILE=/path/key.json`. No secrets are stored in co
 | `--keep-revision-forever` | off | Pin the copy's head revision (binary files; uses storage). |
 | `--fast-list` | off | Batch sibling folders into one list call — faster on wide trees (opt-in). |
 | `--skip-completed-folders` | off | On resume, skip re-listing subtrees copied in full last run (faster resume; won't pick up newly-added files in those subtrees; works with both default and `--fast-list`). |
+| `--web` | off | Launch the Local Web UI Cockpit (`--host`, `--port`, `--no-browser`). |
+| `--client-secrets` | – | OAuth Desktop `client_secrets.json` for 1-time local browser login (cached in `--token-file`). |
 | `--dry-run` | off | Preview only. |
 | `--version` | – | Print the package version and exit. |
 

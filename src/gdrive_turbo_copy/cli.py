@@ -32,8 +32,15 @@ def build_parser() -> argparse.ArgumentParser:
         description="Fast, resumable, server-side Google Drive folder-to-folder copier.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("--source", required=True, help="Source Drive folder link or ID.")
-    parser.add_argument("--dest", required=True, help="Destination Drive folder link or ID.")
+    parser.add_argument(
+        "--web", action="store_true",
+        help="Launch the Local Web UI Cockpit in your browser (multi-job queue + live dashboard).",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="Web UI bind host (default 127.0.0.1).")
+    parser.add_argument("--port", type=int, default=8765, help="Web UI bind port (default 8765).")
+    parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser with --web.")
+    parser.add_argument("--source", default="", help="Source Drive folder link or ID (required without --web).")
+    parser.add_argument("--dest", default="", help="Destination Drive folder link or ID (required without --web).")
     parser.add_argument(
         "--workers", type=int, default=DEFAULT_WORKERS, help="Parallel workers (1-16, default 4)."
     )
@@ -82,7 +89,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--no-colab", action="store_true",
-        help="Skip Colab auth; use ADC / service-account credentials.",
+        help="Skip Colab auth; use Desktop OAuth / ADC / service-account credentials.",
+    )
+    parser.add_argument(
+        "--client-secrets", default=None,
+        help="Path to Google OAuth Desktop client_secrets.json (saves token locally after 1-time browser login).",
+    )
+    parser.add_argument(
+        "--token-file", default=None,
+        help="Path to store/load cached Desktop OAuth token.json (default ~/.gdrive_turbo_copy/token.json).",
     )
     parser.add_argument("--log-level", default="INFO", help="Logging level (default INFO).")
     parser.add_argument("--json-logs", action="store_true", help="Emit JSON log lines.")
@@ -140,8 +155,20 @@ def _print_summary(result) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     logger = setup_logging(args.log_level, json_format=args.json_logs)
+
+    if args.web:
+        from .web import serve_web
+
+        return serve_web(
+            host=args.host,
+            port=args.port,
+            open_browser=not args.no_browser,
+            client_secrets_file=args.client_secrets,
+            token_file=args.token_file,
+        )
 
     config = config_from_args(args)
     errors = config.validate()
@@ -160,7 +187,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     from .pacer import make_pacer
 
     try:
-        factory = make_service_factory(prefer_colab=not args.no_colab)
+        factory = make_service_factory(
+            prefer_colab=not args.no_colab,
+            client_secrets_file=args.client_secrets,
+            token_file=args.token_file,
+        )
     except Exception as exc:
         logger.error("authentication failed: %s", exc)
         return 3
@@ -198,6 +229,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if result.dry_run:
         return 1 if (result.stop_reason or result.has_failures or result.had_listing_errors) else 0
     return 0 if result.fully_ok else 1
+
+
+def web_main(argv: Sequence[str] | None = None) -> int:
+    """Dedicated console entrypoint ``gdrive-turbo-copy-web``."""
+    raw = list(sys.argv[1:] if argv is None else argv)
+    return main(["--web", *raw])
 
 
 if __name__ == "__main__":  # pragma: no cover
