@@ -177,6 +177,10 @@ class Copier:
         # Fast-resume bookkeeping (only populated when skip_completed_folders is on):
         self._tree: dict[str, _FolderNode] = {}
         self._listing_error_folders: set[str] = set()
+        # Newly-created destination folders are guaranteed empty right after creation:
+        # skipping redundant search/list calls on them saves ~2 API calls per new folder.
+        self._fresh_dest_parents: set[str] = set()
+        self._fresh_dest_index: set[str] = set()
 
     # -- public -------------------------------------------------------------
 
@@ -899,13 +903,15 @@ class Copier:
         if effective_key:
             with self._lock:
                 cached = self._state.folder_map.get(effective_key)
+                parent_is_fresh = dest_parent_id in self._fresh_dest_parents
             if cached and self._verify_dest_folder(cached, effective_key, bool(shortcut_id)):
                 return cached
-            existing = self._find_dest_folder(dest_parent_id, source_folder_id, shortcut_id)
-            if existing:
-                with self._lock:
-                    self._state.folder_map[effective_key] = existing
-                return existing
+            if not parent_is_fresh:
+                existing = self._find_dest_folder(dest_parent_id, source_folder_id, shortcut_id)
+                if existing:
+                    with self._lock:
+                        self._state.folder_map[effective_key] = existing
+                    return existing
         if self.config.dry_run:
             return None
         app_props = {"copied_by_tool": TOOL_TAG}
@@ -924,10 +930,14 @@ class Copier:
             self._raise_if_fatal_quota(exc, f"creating folder '{name}'")
             raise RuntimeError(f"Could not create folder '{name}': {exc}") from exc
         new_id = created.get("id")
-        if effective_key and new_id:
+        if new_id:
             with self._lock:
-                self._state.folder_map[effective_key] = new_id
-            self._save_log(force=False)
+                self._fresh_dest_parents.add(new_id)
+                self._fresh_dest_index.add(new_id)
+                if effective_key:
+                    self._state.folder_map[effective_key] = new_id
+            if effective_key:
+                self._save_log(force=False)
         return new_id
 
     def _find_dest_folder(
@@ -1069,6 +1079,11 @@ class Copier:
     def _build_index(self, dest_folder_id: str | None) -> DestinationIndex:
         if not dest_folder_id:
             return DestinationIndex()
+        with self._lock:
+            if dest_folder_id in self._fresh_dest_index:
+                # One-shot skip: folder was just created empty by this run.
+                self._fresh_dest_index.discard(dest_folder_id)
+                return DestinationIndex()
         items: list[DriveFile] = []
         page_token: str | None = None
         while True:

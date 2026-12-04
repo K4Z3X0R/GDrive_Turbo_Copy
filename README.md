@@ -52,8 +52,9 @@ Interrupted? Just run the same command again — it resumes and skips what's alr
 | Fast 🚀 | Safe 🛡️ |
 |---|---|
 | **Server-side `files.copy`** — Google copies on its servers, zero download/upload bandwidth, verified straight from the copy response (~2x fewer API calls) | **Idempotent**: re-runs detect & skip copied items via `appProperties` even if the log is gone |
-| **Multi-threaded** (1–16 workers) with **adaptive** back-off/recovery | **Post-copy verification** of every file (id / name / MIME / md5 / size) before marking done |
-| **Adaptive rate pacing** (AIMD token bucket): starts at ~10 req/s, auto-tunes down on throttling and back up on success | **Resume log** is schema-versioned, **SHA-256 integrity-hashed**, written atomically |
+| **Fresh-folder fast path** — skips redundant search/list calls on newly created destination folders (saves ~2 API calls per new folder) | **Post-copy verification** of every file (id / name / MIME / md5 / size) before marking done |
+| **Multi-threaded** (1–16 workers, incl. parallel file shortcuts) with **adaptive** back-off/recovery & thread-safe OAuth refresh | **Resume log** is schema-versioned, **SHA-256 integrity-hashed**, written atomically with adaptive flush cadence |
+| **Adaptive rate pacing** (AIMD token bucket): starts at ~10 req/s, auto-tunes down on throttling and back up on success | **Resilient transport**: 120s HTTP socket timeouts + automatic retries on transient TCP/SSL/network blips |
 | **Global `Retry-After` cooldown** — when Drive says "slow down", *all* workers wait out the window together | **Quota guard** reserves bytes under a lock and **stops gracefully** before the cap |
 | **`--fast-list`** ORs up to 50 sibling folders into one list call on wide trees | **Never silently skips** a folder (multi-parent listing has a per-folder fallback) |
 | Minimal API payloads via field masks | **Circuit breaker** bails after sustained rate-limiting instead of hammering for 24h |

@@ -131,6 +131,7 @@ def test_render_result_card_escapes_html_and_formats_summary():
     assert "&lt;boom&gt;" in card
     assert "<hit>" not in card
     assert "Compute Units" in card
+    assert "gd-fail-list" in card and "x.bin" in card and "old.bin" in card
 
     plain = format_plain_summary(result, elapsed_sec=65, log_file="/content/run.log")
     assert "Skipped folders: 2" in plain
@@ -302,6 +303,7 @@ def test_notebook_cells_execute_end_to_end_colab_pro_plus(monkeypatch, tmp_path)
     assert ns["result"] is not None
     assert ns["result"].fully_ok
     assert ns["result"].copied_count == 1
+    assert "Hoàn tất" in ns["status_bar"].value and "Đã copy <b>1</b>" in ns["status_bar"].value
     assert unassigned["count"] == 1  # Colab Pro+ auto-disconnect fired cleanly
     assert (tmp_path / "nb_run.log").exists()
     html_cards = [item[1] for item in displayed if isinstance(item, tuple) and item[0] == "HTML"]

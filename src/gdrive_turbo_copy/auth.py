@@ -11,6 +11,7 @@ runtime via an environment variable.
 from __future__ import annotations
 
 import os
+import threading
 from typing import Callable
 
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
@@ -19,10 +20,38 @@ DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
 DEFAULT_HTTP_TIMEOUT = 120
 
 
+def _wrap_thread_safe_refresh(credentials):
+    """Serialize concurrent OAuth2 token refreshes across worker threads.
+
+    ``google-auth`` Credentials objects mutate ``token``/``expiry`` without a
+    lock; at the 60-minute mark on a multi-worker Colab Pro+ run, all workers
+    can hit expiry simultaneously. Double-checked locking ensures only one
+    refresh RPC fires per hour while siblings reuse the freshly minted token.
+    """
+    refresh = getattr(credentials, "refresh", None)
+    if not callable(refresh) or getattr(credentials, "_gdrive_turbo_refresh_locked", False):
+        return credentials
+    lock = threading.Lock()
+
+    def _locked_refresh(request):
+        with lock:
+            if getattr(credentials, "valid", False) and not getattr(credentials, "expired", True):
+                return
+            refresh(request)
+
+    try:
+        credentials.refresh = _locked_refresh
+        credentials._gdrive_turbo_refresh_locked = True
+    except (AttributeError, TypeError):
+        pass
+    return credentials
+
+
 def _build(credentials=None, *, timeout: int = DEFAULT_HTTP_TIMEOUT):
     from googleapiclient.discovery import build
 
     if credentials is not None:
+        credentials = _wrap_thread_safe_refresh(credentials)
         try:
             import google_auth_httplib2  # type: ignore
             import httplib2  # type: ignore

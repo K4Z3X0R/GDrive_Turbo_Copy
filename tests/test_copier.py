@@ -248,6 +248,8 @@ def test_dest_index_error_marks_had_listing_errors():
     c = _IndexFailClient()
     src_root = c.add_folder("SourceRoot")
     dst_parent = c.add_folder("DestParent")
+    # Pre-create destination root (resume scenario) so _build_index must list it.
+    c.add_folder("SourceRoot", dst_parent, app_properties={"source_folder_id": src_root})
     c.add_file("a.txt", src_root, size=3, md5="ma", mime="text/plain")
 
     result = Copier(c, _cfg(src_root, dst_parent)).run()
@@ -327,3 +329,50 @@ def test_flush_threshold_widens_as_log_grows():
     for count, expected in [(0, 50), (1999, 50), (2000, 200), (10_000, 1000), (50_000, 2000)]:
         copier._state.copied_ids = {f"id{i}" for i in range(count)}
         assert copier._flush_threshold() == expected
+
+
+def test_fresh_folders_skip_redundant_search_and_index_calls():
+    class _TrackingClient(FakeDriveClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.search_queries: list[str] = []
+
+        def search(self, query, **kwargs):
+            self.search_queries.append(query)
+            return super().search(query, **kwargs)
+
+    c = _TrackingClient()
+    src_root = c.add_folder("SourceRoot")
+    dst_parent = c.add_folder("DestParent")
+    sub1 = c.add_folder("sub1", src_root)
+    sub2 = c.add_folder("sub2", sub1)
+    c.add_file("a.txt", src_root, size=3, md5="ma", mime="text/plain")
+    c.add_file("b.txt", sub1, size=4, md5="mb", mime="text/plain")
+    c.add_file("c.txt", sub2, size=5, md5="mc", mime="text/plain")
+
+    r1 = Copier(c, _cfg(src_root, dst_parent)).run()
+    assert r1.fully_ok and r1.copied_count == 3
+    # Only the initial search in pre-existing dst_parent should occur;
+    # searches inside newly created dest folders are skipped.
+    assert len(c.search_queries) == 1
+    assert f"'{dst_parent}' in parents" in c.search_queries[0]
+    # None of the newly created destination folders should have been listed by _build_index.
+    dest_folders = {
+        fid
+        for fid, n in c.nodes.items()
+        if (n.get("appProperties") or {}).get("source_folder_id") in (src_root, sub1, sub2)
+    }
+    # Dest root is listed once by resume.load() and once by cleanup(); subfolders are never listed!
+    sub_dests = {
+        fid
+        for fid, n in c.nodes.items()
+        if (n.get("appProperties") or {}).get("source_folder_id") in (sub1, sub2)
+    }
+    assert len(dest_folders) == 3
+    assert not (sub_dests & set(c.list_children_calls))
+
+    # On resume (second run), existing destination folders ARE indexed normally so nothing re-copies.
+    c.list_children_calls.clear()
+    r2 = Copier(c, _cfg(src_root, dst_parent)).run()
+    assert r2.fully_ok and r2.copied_count == 0 and r2.skipped_count == 3
+    assert sub_dests.issubset(set(c.list_children_calls))

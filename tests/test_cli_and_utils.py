@@ -185,6 +185,38 @@ def test_auth_build_configures_http_timeout(monkeypatch):
     assert captured["kw"]["cache_discovery"] is False
 
 
+def test_thread_safe_oauth_refresh_single_flight():
+    from gdrive_turbo_copy.auth import _wrap_thread_safe_refresh
+
+    class _FakeCreds:
+        def __init__(self) -> None:
+            self.valid = False
+            self.expired = True
+            self.refresh_calls = 0
+
+        def refresh(self, _request) -> None:
+            time.sleep(0.03)
+            self.refresh_calls += 1
+            self.valid = True
+            self.expired = False
+
+    creds = _wrap_thread_safe_refresh(_FakeCreds())
+    barrier = threading.Barrier(8)
+
+    def hit():
+        barrier.wait()
+        creds.refresh(object())
+
+    threads = [threading.Thread(target=hit) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert creds.refresh_calls == 1
+    assert creds.valid and not creds.expired
+
+
 # --- Logging utils -----------------------------------------------------------
 
 
