@@ -13,8 +13,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Iterable
-from typing import Callable
+from collections.abc import Callable, Iterable
 
 from .concurrency import AdaptiveConcurrencyController
 from .logging_utils import get_logger

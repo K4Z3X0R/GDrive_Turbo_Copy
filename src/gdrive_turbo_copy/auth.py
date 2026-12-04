@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 import threading
-from typing import Callable
+from collections.abc import Callable
 
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
 # Socket timeout (seconds) on every Drive API HTTP connection so a stalled TCP
