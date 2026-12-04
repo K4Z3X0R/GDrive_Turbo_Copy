@@ -7,7 +7,7 @@ name = "gdrive-turbo-copy"
 version = "2.5.0"
 description = "Fast, resumable, server-side Google Drive folder-to-folder copier with Shared Drive support."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "ekaznyra" }]
 keywords = ["google-drive", "copy", "colab", "drive-api", "backup"]
@@ -46,7 +46,7 @@ timeout = 60
 [tool.ruff]
 line-length = 100
 src = ["src", "tests"]
-target-version = "py39"
+target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP", "B"]
