@@ -2,7 +2,8 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/K4Z3X0R/GDrive_Turbo_Copy/blob/main/GDrive_Turbo_Copy.ipynb)
 [![CI](https://github.com/K4Z3X0R/GDrive_Turbo_Copy/actions/workflows/ci.yml/badge.svg)](https://github.com/K4Z3X0R/GDrive_Turbo_Copy/actions/workflows/ci.yml)
-![Python](https://img.shields.io/badge/python-3.9%2B-blue)
+[![Release](https://img.shields.io/github/v/release/K4Z3X0R/GDrive_Turbo_Copy?color=00f0ff)](https://github.com/K4Z3X0R/GDrive_Turbo_Copy/releases)
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 > **Sao chép thư mục Google Drive → Google Drive siêu tốc** — server-side (không tốn băng thông), đa luồng, **resume** khi bị ngắt, chống trùng và **xác minh sau khi copy**.
