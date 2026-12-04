@@ -181,3 +181,33 @@ def test_execute_with_zero_max_attempts_runs_once():
 
     assert execute_with_retry(once, policy=RetryPolicy(max_attempts=0), sleep=lambda d: None) == "ok"
     assert calls["n"] == 1
+
+
+def test_transient_network_and_socket_errors_are_retried():
+    import http.client
+    import ssl
+
+    class ServerNotFoundError(Exception):
+        pass
+
+    for exc in (
+        TimeoutError("read timed out"),
+        ConnectionResetError("reset by peer"),
+        BrokenPipeError("broken pipe"),
+        ssl.SSLError("EOF occurred in violation of protocol"),
+        http.client.RemoteDisconnected("closed"),
+        http.client.IncompleteRead(b"partial"),
+        ServerNotFoundError("dns blip"),
+    ):
+        assert classify_error(exc) is ErrorClass.TRANSIENT
+
+    calls = {"n": 0}
+
+    def flaky_net():
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise ConnectionResetError("dropped")
+        return "recovered"
+
+    assert execute_with_retry(flaky_net, sleep=lambda d: None) == "recovered"
+    assert calls["n"] == 3

@@ -156,6 +156,35 @@ def test_fetch_account_identifier_fallbacks():
     assert fetch_account_identifier(_EmptyRootClient()) is None
 
 
+def test_auth_build_configures_http_timeout(monkeypatch):
+    import sys
+    import types
+
+    from gdrive_turbo_copy.auth import DEFAULT_HTTP_TIMEOUT, _build
+
+    captured: dict[str, object] = {}
+
+    fake_httplib2 = types.ModuleType("httplib2")
+    fake_httplib2.Http = lambda timeout=None: ("HTTP", timeout)
+
+    fake_ga_http = types.ModuleType("google_auth_httplib2")
+    fake_ga_http.AuthorizedHttp = lambda creds, http=None: ("AUTHED", creds, http)
+
+    fake_disc = types.ModuleType("googleapiclient.discovery")
+    fake_disc.build = lambda api, ver, **kw: captured.update({"api": api, "ver": ver, "kw": kw}) or "SVC"
+    fake_gapi = types.ModuleType("googleapiclient")
+    fake_gapi.discovery = fake_disc
+
+    monkeypatch.setitem(sys.modules, "httplib2", fake_httplib2)
+    monkeypatch.setitem(sys.modules, "google_auth_httplib2", fake_ga_http)
+    monkeypatch.setitem(sys.modules, "googleapiclient", fake_gapi)
+    monkeypatch.setitem(sys.modules, "googleapiclient.discovery", fake_disc)
+
+    assert _build(credentials="CREDS") == "SVC"
+    assert captured["kw"]["http"] == ("AUTHED", "CREDS", ("HTTP", DEFAULT_HTTP_TIMEOUT))
+    assert captured["kw"]["cache_discovery"] is False
+
+
 # --- Logging utils -----------------------------------------------------------
 
 

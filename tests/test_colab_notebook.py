@@ -124,6 +124,7 @@ def test_render_result_card_escapes_html_and_formats_summary():
         auto_disconnected=True,
     )
     assert "1h 01m 05s" in card
+    assert "MB/s" in card
     assert "Nhánh bỏ qua <b>2</b>" in card
     assert "Lỗi cũ chưa xong <b>1</b>" in card
     assert "Quota &lt;hit&gt; &amp; stopped" in card
@@ -134,6 +135,7 @@ def test_render_result_card_escapes_html_and_formats_summary():
     plain = format_plain_summary(result, elapsed_sec=65, log_file="/content/run.log")
     assert "Skipped folders: 2" in plain
     assert "Prior failures:  1" in plain
+    assert "Avg speed:" in plain and "MB/s" in plain
     assert "1m 05s" in plain
     assert format_duration(42) == "42s"
 

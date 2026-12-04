@@ -105,3 +105,23 @@ def test_shortcut_to_trashed_target_recorded_as_failed():
 
     assert result.copied_count == 0
     assert any(fi.reason == "cannotAccessShortcutTarget" for fi in result.failed_items)
+
+
+def test_file_shortcuts_copy_in_parallel_with_multiple_workers():
+    c = FakeDriveClient()
+    src_root = c.add_folder("SourceRoot")
+    dst_parent = c.add_folder("DestParent")
+    vault = c.add_folder("Vault")
+    for i in range(6):
+        target = c.add_file(f"real{i}.txt", vault, size=10 + i, md5=f"m{i}", mime="text/plain")
+        c.add_shortcut(f"link{i}.txt", src_root, target)
+
+    cfg = CopyConfig(
+        source_link=folder_link(src_root),
+        dest_link=folder_link(dst_parent),
+        workers=4,
+        verify_mode=VerifyMode.CHECKSUM,
+    )
+    result = Copier(c, cfg).run()
+    assert result.fully_ok
+    assert result.copied_count == 6

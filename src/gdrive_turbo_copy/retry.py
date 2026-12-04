@@ -8,10 +8,13 @@ fake error objects.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import math
 import random
+import socket
+import ssl
 import time
 from dataclasses import dataclass
 from datetime import timezone
@@ -53,6 +56,24 @@ _FATAL_SKIP_REASONS = {
     "filenotexportable",
     "downloadrestrictedforrevision",
     "cannotmodifyinheritedteamdrivepermission",
+}
+# Transport / socket exceptions from stdlib or httplib2/google-auth that indicate
+# transient network blips (dropped TCP connections, SSL EOFs, timeouts, DNS hiccups)
+# and are safe to retry on long runs (e.g. multi-hour Colab Pro+ background jobs).
+_TRANSIENT_EXCEPTION_TYPES = (
+    TimeoutError,
+    socket.timeout,
+    ConnectionError,
+    ssl.SSLError,
+    http.client.HTTPException,
+)
+_TRANSIENT_EXCEPTION_NAMES = {
+    "ServerNotFoundError",
+    "RedirectMissingLocation",
+    "FailedToDecompressContent",
+    "HttpLib2Error",
+    "TransportError",
+    "RefreshError",
 }
 
 
@@ -102,6 +123,11 @@ def classify_error(error: BaseException) -> ErrorClass:
     if reason_l in _RATE_LIMIT_REASONS:
         return ErrorClass.TRANSIENT
     if status in _RETRYABLE_STATUS:
+        return ErrorClass.TRANSIENT
+    if status is None and (
+        isinstance(error, _TRANSIENT_EXCEPTION_TYPES)
+        or type(error).__name__ in _TRANSIENT_EXCEPTION_NAMES
+    ):
         return ErrorClass.TRANSIENT
     if reason_l in _FATAL_SKIP_REASONS:
         return ErrorClass.FATAL_PERMISSION

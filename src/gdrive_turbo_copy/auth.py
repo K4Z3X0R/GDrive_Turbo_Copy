@@ -14,14 +14,26 @@ import os
 from typing import Callable
 
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
+# Socket timeout (seconds) on every Drive API HTTP connection so a stalled TCP
+# socket never freezes a long-running Colab Pro+ background job indefinitely.
+DEFAULT_HTTP_TIMEOUT = 120
 
 
-def _build(credentials=None):
+def _build(credentials=None, *, timeout: int = DEFAULT_HTTP_TIMEOUT):
     from googleapiclient.discovery import build
 
-    if credentials is None:
-        return build("drive", "v3", cache_discovery=False)
-    return build("drive", "v3", credentials=credentials, cache_discovery=False)
+    if credentials is not None:
+        try:
+            import google_auth_httplib2  # type: ignore
+            import httplib2  # type: ignore
+
+            authed_http = google_auth_httplib2.AuthorizedHttp(
+                credentials, http=httplib2.Http(timeout=timeout)
+            )
+            return build("drive", "v3", http=authed_http, cache_discovery=False)
+        except Exception:
+            return build("drive", "v3", credentials=credentials, cache_discovery=False)
+    return build("drive", "v3", cache_discovery=False)
 
 
 def make_service_factory(
@@ -46,9 +58,16 @@ def make_service_factory(
             from google.colab import auth as colab_auth  # type: ignore
 
             colab_auth.authenticate_user()
+            colab_creds = None
+            try:
+                import google.auth  # type: ignore
+
+                colab_creds, _ = google.auth.default(scopes=scopes)
+            except Exception:
+                colab_creds = None
 
             def colab_factory() -> object:
-                return _build()
+                return _build(colab_creds)
 
             return colab_factory
         except Exception:

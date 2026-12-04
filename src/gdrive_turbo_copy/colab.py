@@ -327,6 +327,10 @@ def format_plain_summary(
             lines.append(f"  Prior failures:  {len(result.previous_failed_items)} unresolved")
         lines.append(f"  Volume:          {result.copied_bytes / GIB:.2f} GB")
     lines.append(f"  Elapsed:         {format_duration(elapsed_sec)}")
+    if not result.dry_run and elapsed_sec > 0 and (result.copied_count or result.copied_bytes):
+        mb_s = (result.copied_bytes / (1024 * 1024)) / elapsed_sec
+        files_min = result.copied_count / (elapsed_sec / 60.0)
+        lines.append(f"  Avg speed:       {mb_s:.2f} MB/s ({files_min:.1f} files/min)")
     if log_file:
         lines.append(f"  Full log:        {log_file}")
     if result.stop_reason:
@@ -370,6 +374,9 @@ def render_result_card_html(
         pills = "".join(pills_parts)
 
     pills += f"<span class='gd-pill'>⏱️ <b>{html.escape(format_duration(elapsed_sec))}</b></span>"
+    if not result.dry_run and elapsed_sec > 0 and (result.copied_count or result.copied_bytes):
+        mb_s = (result.copied_bytes / (1024 * 1024)) / elapsed_sec
+        pills += f"<span class='gd-pill'>⚡ <b>{mb_s:.1f} MB/s</b></span>"
 
     ok_state = (
         result.dry_run

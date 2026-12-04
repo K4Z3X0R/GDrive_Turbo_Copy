@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from dataclasses import dataclass, field
@@ -171,6 +172,7 @@ class Copier:
         self._progress_every = 25
         self._copied_session = 0
         self._run_bytes = 0  # bytes reserved/copied this run (drives the size guard)
+        self._run_started_at = time.monotonic()
         self._consec_rate_fail = 0  # consecutive copy ops that exhausted retries on rate limits
         # Fast-resume bookkeeping (only populated when skip_completed_folders is on):
         self._tree: dict[str, _FolderNode] = {}
@@ -260,6 +262,7 @@ class Copier:
         if workers > WORKER_WARN_THRESHOLD:
             log_event(self.log, logging.WARNING, "high_worker_count", workers=workers)
         self._executor = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+        self._run_started_at = time.monotonic()
         log_event(self.log, logging.INFO, "run_start", run_id=self.run_id, workers=workers, dry_run=cfg.dry_run)
 
         completed = False
@@ -384,7 +387,7 @@ class Copier:
                 if target.is_folder:
                     self._enqueue_folder(target, src.id, dest_parent_id, visited, parent_source_id, pending)
                 else:
-                    self._copy_file(dest_parent_id, target, index, parent_source_id, shortcut_id=src.id)
+                    self._submit_file(dest_parent_id, target, index, parent_source_id, shortcut_id=src.id)
             elif src.is_folder:
                 self._enqueue_folder(src, None, dest_parent_id, visited, parent_source_id, pending)
             else:
@@ -530,7 +533,7 @@ class Copier:
             if target.is_folder:
                 self._copy_folder(dest_parent_id, target, visited, parent_source_id, shortcut_id=src.id)
             else:
-                self._copy_file(dest_parent_id, target, index, parent_source_id, shortcut_id=src.id)
+                self._submit_file(dest_parent_id, target, index, parent_source_id, shortcut_id=src.id)
             return
         self._copy_folder(dest_parent_id, src, visited, parent_source_id, shortcut_id=None)
 
@@ -591,9 +594,11 @@ class Copier:
         src: DriveFile,
         index: DestinationIndex,
         parent_source_id: str,
+        *,
+        shortcut_id: str | None = None,
     ) -> None:
         if self._executor is None:
-            self._copy_file(dest_parent_id, src, index, parent_source_id)
+            self._copy_file(dest_parent_id, src, index, parent_source_id, shortcut_id=shortcut_id)
             return
         max_pending = max(self.config.workers * 4, 16)
         with self._lock:
@@ -609,23 +614,28 @@ class Copier:
         if self._stop.is_set():
             return
         fut = self._executor.submit(
-            self._copy_file_worker, dest_parent_id, src, index, parent_source_id
+            self._copy_file_worker, dest_parent_id, src, index, parent_source_id, shortcut_id
         )
         with self._lock:
             self._futures.add(fut)
 
-    def _copy_file_worker(self, dest_parent_id, src, index, parent_source_id) -> None:
+    def _copy_file_worker(
+        self, dest_parent_id, src, index, parent_source_id, shortcut_id: str | None = None
+    ) -> None:
         if self._stop.is_set():
             return
         try:
-            self._copy_file(dest_parent_id, src, index, parent_source_id)
+            self._copy_file(dest_parent_id, src, index, parent_source_id, shortcut_id=shortcut_id)
         except QuotaStopped:
             pass
         except Exception as exc:  # noqa: BLE001 - record unexpected worker failure
             reason, message, _ = parse_http_error(exc)
             self._record_failed(
                 src, reason=reason or "workerError", message=message or str(exc),
-                parent_source_id=parent_source_id, effective_source_id=src.id,
+                parent_source_id=parent_source_id,
+                shortcut_target_id=(src.id if shortcut_id else None),
+                source_shortcut_id=shortcut_id,
+                effective_source_id=shortcut_id or src.id,
             )
 
     def _copy_file(
@@ -1165,10 +1175,17 @@ class Copier:
             self._consec_rate_fail = 0  # a success breaks the rate-limit streak
             session = self._copied_session
             total_bytes = self._state.copied_bytes
+            session_bytes = self._result.copied_bytes
+            skipped = self._result.skipped_count
+            failed = len(self._result.failed_items)
         if session % self._progress_every == 0:
+            elapsed = max(0.001, time.monotonic() - self._run_started_at)
             log_event(
                 self.log, logging.INFO, "progress",
-                copied=session, gb=round(total_bytes / GIB, 2),
+                copied=session, skipped=skipped, failed=failed,
+                gb=round(total_bytes / GIB, 2),
+                mb_s=round(session_bytes / (1024 * 1024) / elapsed, 2),
+                files_min=round(session / (elapsed / 60.0), 1),
             )
         self._maybe_flush()
 
